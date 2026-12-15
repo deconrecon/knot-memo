@@ -2,40 +2,42 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key>
-    <string>Knot</string>
-    <key>CFBundleDisplayName</key>
-    <string>结绳</string>
-    <key>CFBundleIdentifier</key>
-    <string>app.knotmemo.knot</string>
-    <key>CFBundleExecutable</key>
-    <string>Knot</string>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>zh-Hans</string>
-    <key>CFBundleLocalizations</key>
-    <array>
-        <string>zh-Hans</string>
-        <string>en</string>
-    </array>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>结绳需要使用麦克风以将你的语音记录转录为文字。</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>结绳使用语音识别将你的口述内容转为文字记忆。</string>
-    <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>开启上游 Agent 模式时，结绳需要访问日历以添加日程事件。</string>
-    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
-    <string>开启上游 Agent 模式时，结绳需要写入日历以创建日程事件。</string>
-    <key>NSRemindersFullAccessUsageDescription</key>
-    <string>开启上游 Agent 模式时，结绳需要访问提醒事项以创建待办提醒。</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleDisplayName</key>
+	<string>结绳</string>
+	<key>CFBundleExecutable</key>
+	<string>Knot</string>
+	<key>CFBundleIconFile</key>
+	<string>Knot</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.knotmemo.knot</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+		<string>en</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>Knot</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>开启上游 Agent 模式时，结绳需要访问日历以添加日程事件。</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>开启上游 Agent 模式时，结绳需要写入日历以创建日程事件。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>结绳需要使用麦克风以将你的语音记录转录为文字。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>开启上游 Agent 模式时，结绳需要访问提醒事项以创建待办提醒。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>结绳使用语音识别将你的口述内容转为文字记忆。</string>
 </dict>
 </plist>

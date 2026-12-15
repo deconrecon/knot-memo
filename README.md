@@ -1,158 +1,175 @@
 <p align="center">
-  <img src="assets/icon-readme.png" alt="Flytrap" width="200" />
+  <img src="docs/images/icon.png" alt="结绳" width="128" />
 </p>
 
-<h1 align="center">Flytrap</h1>
+<h1 align="center">结绳 Knot</h1>
+
+<p align="center">Mac 菜单栏里的记事本：随手记几个关键词，AI 帮你补全成一条完整的记忆，存成 Markdown。</p>
 
 <p align="center">
-  <em>macOS menu-bar quick-capture for Obsidian</em>
-</p>
-
-<p align="center">
-  <a href="https://github.com/jakobtfaber/flytrap/actions/workflows/test.yml"><img alt="tests" src="https://github.com/jakobtfaber/flytrap/actions/workflows/test.yml/badge.svg"></a>
+  <a href="https://github.com/deconrecon/knot-memo/actions/workflows/test.yml"><img alt="tests" src="https://github.com/deconrecon/knot-memo/actions/workflows/test.yml/badge.svg"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey">
-  <img alt="swift" src="https://img.shields.io/badge/swift-5.9-orange">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
----
+<p align="center">简体中文 · <a href="README.en.md">English</a></p>
 
-Flytrap is a macOS menu-bar app for capturing thoughts straight into an Obsidian vault. Press a hotkey, type or speak, hit save — your note lands as a timestamped entry in today's daily note. No clipboard step, no app switch, no friction.
+![记、反问、预览](docs/images/flow.png)
 
-## Features
+名字取自"结绳记事"：在绳子上打一个结，记下一件事。
 
-- **Hotkey-driven capture panel.** A floating panel that appears above all spaces and full-screen apps. Toggle on, type or paste, save, dismiss.
-- **Antigravity Agent mode (Reminders, Calendar & TaskNotes).** Press `Ctrl+Option+Space` to open directly in Agent mode (or press `Cmd+Shift+Return` from Vault mode) to send a messy jot straight to `agy` in the background. Flytrap dismisses immediately, cleans up the note, adds it to Apple Reminders (`remindctl`), Apple Calendar (iCloud), or TaskNotes, and posts a macOS notification with what was created.
-- **Voice dictation.** A second hotkey toggles Apple's `SFSpeechRecognizer` to transcribe what you say into the panel as you speak.
-- **Multi-modal entries.** Text, voice notes, dropped/pasted images and videos, and links are all captured as a single session.
-- **Optional Claude cleanup.** With an Anthropic API key set in Settings, a one-click button reformats messy dictation into clean prose before save.
-- **Append-only daily notes.** Every save lands in `<your-vault>/Captures/YYYY-MM-DD.md` under a `## H:mm a` time heading. Multiple captures across the same day go into the same file, separated by `---`.
-- **Survives crashes.** In-flight drafts persist to `~/Library/Application Support/Flytrap/pending-session.json` until you save or discard.
-- **Template menu-bar icon.** The Venus flytrap silhouette in your menu bar auto-tints to match light/dark mode.
+按一下快捷键，面板从菜单栏弹出。随手写下"周三 牙医"这样的几个词，AI 会先问你缺的信息（几点？去哪家？），再整理成带标题、类目和标签的一条记忆，存进你指定的文件夹。每条记忆是一个独立的 Markdown 文件，用 Obsidian、任何编辑器，或者交给其他 AI Agent 都能直接读。
 
-## Hotkeys
+## 功能
 
-| Key | Action |
-|---|---|
-| `Ctrl+Space` | Toggle capture panel (Vault mode) |
-| `Ctrl+Option+Space` | Toggle capture panel in Agent mode (Reminders / Calendar / TaskNotes) |
-| `Ctrl+Shift+Space` | Toggle voice dictation |
-| `Cmd+Return` | Submit to active mode (Vault or Agent) |
-| `Cmd+Shift+Return` | Submit to alternate mode (Agent from Vault, or Vault from Agent) |
-| `Esc` (tap) | Close panel |
-| `Esc` (hold ~1.5s) | Discard current draft |
+- **记**：一行起步，随字往下长。`⌘↩` 交给 AI 整理，`⌘⇧↩` 不经 AI 直接保存原文。可以拖入或粘贴图片和文件。
+- **反问**：信息不够时，AI 先问你几个问题（最多 3 轮，可设置），回车跳到下一题；`⌘↩` 不答了，就这样整理。
+- **预览**：先给出文件名和类目，点标题或正文直接改，`⌘L` 换类目，`⌘T` 加标签，回车保存。
+- **找**：`⌘F` 进入搜索，面板展宽成左列表、右正文；搜不到时回车就把这个词记成新记忆。
+- **后台整理**：整理时按 `esc` 收起面板，后台继续。整理完菜单栏图标多一个小点，等你回来确认。
+- **三套外观**：素笺、绳尺、澄明，各有浅色和深色，设置窗口一起跟着变。
+- **给 Agent 用**：记忆库根目录自动维护 `INDEX.md`（索引）和 `AGENTS.md`（说明）；自带 `knot-mcp`，Claude Code 等工具可以通过 MCP 搜索、读取和新增记忆。
+- **模型自选**：任何 OpenAI 兼容接口都行，比如本机的 Ollama、LM Studio、oMLX，也可以用云端服务。支持设置思考档位。
 
-Right-click the menu-bar icon for Settings and Quit.
+![找](docs/images/find.png)
 
-## Build & install
+![三套外观，各有浅色和深色](docs/images/themes.png)
 
-Requires macOS 14+ and Xcode 15+. Build via `xcodebuild` so the bundled icon resources land in the .app correctly:
+## 安装
 
-```bash
-git clone git@github.com:jakobtfaber/flytrap.git
-cd flytrap
+**下载安装包**：在 [Releases](https://github.com/deconrecon/knot-memo/releases/latest) 下载 `Knot-x.x.x-arm64.dmg`（Apple 芯片 Mac，macOS 14 及以上），打开后把"结绳"拖进"应用程序"。
 
-xcodebuild \
-  -project Flytrap.xcodeproj \
-  -scheme Flytrap \
-  -configuration Release \
-  -derivedDataPath build \
-  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  build
+安装包没有 Apple 开发者签名，也没有经过公证，第一次打开会被系统拦下：
 
-cp -R build/Build/Products/Release/Flytrap.app /Applications/
-open /Applications/Flytrap.app
-```
+1. 看到"Apple 无法验证……"时，先点"完成"（不要点"移到废纸篓"）。
+2. 打开"系统设置 → 隐私与安全性"，在页面下方找到"结绳"，点"仍要打开"，按提示确认。
 
-On first launch the app sits in your menu bar (no Dock icon — `LSUIElement` is `true`). Right-click the icon to open Settings and set your vault path. The default is `~/Obsidian/`.
-
-To run the test suite:
+如果提示"已损坏，无法打开"，先确认安装包是从上面的 Releases 下载的，再在终端运行：
 
 ```bash
-swift test
+xattr -dr com.apple.quarantine /Applications/Knot.app
 ```
 
-## Output format
+**或者从源码打包**，需要 Xcode 或 Command Line Tools（Swift 6 工具链）：
 
-Flytrap writes to `<vault-path>/Captures/<YYYY-MM-DD>.md`. The format is deliberately compatible with downstream Obsidian workflows:
+```bash
+git clone https://github.com/deconrecon/knot-memo.git
+cd knot-memo
+bash scripts/build-app.sh      # 打包成 build/Knot.app
+open build/Knot.app
+```
+
+## 第一次使用
+
+结绳只在菜单栏显示，没有 Dock 图标。第一次启动会自动打开设置：
+
+1. **记忆库**：选一个文件夹存放记忆，可以放在 Obsidian 库里面。
+2. **AI**：填接口地址，例如本机 Ollama 的 `http://127.0.0.1:11434/v1`；需要密钥就填上（密钥存在 macOS 钥匙串里）。点 ↻ 获取模型列表，再点"测试连接"。
+3. 按 `⌃⌥K` 打开面板，开始记。快捷键可以在"通用"里换。
+
+如果记忆库放在"文稿"或"桌面"里，第一次读写时 macOS 会询问文件夹访问权限，点"允许"。
+
+![设置](docs/images/settings.png)
+
+## 快捷键
+
+| 场景 | 按键 | 作用 |
+|---|---|---|
+| 任何地方 | `⌃⌥K` | 打开或收起面板（可在设置里换成 `⌃Space`、`⌥Space`、`⌘⇧K`） |
+| 任何地方 | `⌃⇧Space` | 语音听写（需在设置里打开"语音输入"） |
+| 记 | `⌘↩` / `⌘⇧↩` | AI 整理 / 直接保存原文 |
+| 记 | `⌘F` 或 `⌘2` | 进入"找" |
+| 反问 | `↩` / `⌘↩` / `⌘K` | 下一题 / 就这样整理 / 跳过反问 |
+| 预览 | `↩` / `⌘L` / `⌘T` | 保存 / 换类目 / 加标签 |
+| 找 | `↑↓` / `↩` | 选择 / 用默认应用打开 |
+| 找 | `⌘C` / `⌘⇧C` | 复制正文 / 复制文件路径 |
+| 找 | `⌘1` | 回到"记" |
+| 面板 | `esc` | 收起（整理中会在后台继续）；按住不放丢弃草稿 |
+
+## 记忆的样子
+
+每条记忆一个文件，放在 `<记忆库>/<类目>/日期-标题.md`，图片等附件放在 `<记忆库>/assets/年-月/`：
 
 ```markdown
-# 2026-04-29
-
-## 12:20 PM
-
-A free-form note. Can have multiple paragraphs.
-
-- bullet items
-- and links
-
+---
+id: knot-20261215-140313-b1d2
+title: 2026-12-23 洗牙
+category: 生活
+tags: [牙医, 洗牙, 日程]
+summary: 2026-12-23（下周三）下午三点在市中心诊所洗牙。
+created: 2026-12-15T14:03:13+08:00
+updated: 2026-12-15T14:03:13+08:00
+status: organized
+model: local-model
+source: knot
 ---
 
-## 1:00 PM
+- **时间**：2026-12-23（下周三）下午三点
+- **事项**：洗牙
+- **地点**：市中心诊所
 
-Next entry of the day. The `---` separator and `## H:mm a` heading
-are how the file is parsed by downstream consumers.
+## 原始记录
 
-![[attachments/screenshot.png|500]]
-*screenshot.png*
+> 周三 牙医
+
+- 问：周三具体是几点？
+  答：下周三下午三点，市中心诊所
 ```
 
-The first entry of a day is preceded by a `# YYYY-MM-DD` heading, written only at file creation. Subsequent saves append (via `FileHandle.seekToEndOfFile`) — the file is not read-modify-written, so external Obsidian-side edits are safe as long as you save them before the next Flytrap save lands.
+类目默认有工作、研发、踩坑、想法、资料、生活和收件箱，可以在设置里增删、改说明（最多 15 个）。AI 按类目说明归类，分不出来的放进收件箱。
 
-## Architecture
+## 接入其他 Agent（MCP）
 
-SwiftUI/AppKit hybrid, single executable target.
+`Knot.app` 里带了一个 MCP 服务器 `knot-mcp`，提供四个工具：`remember`（新增记忆）、`search_memories`、`read_memory`、`list_categories`。它默认读取结绳设置里的记忆库位置，也可以用 `--root <路径>` 参数或 `KNOT_ROOT` 环境变量指定。
 
-| Component | Responsibility |
-|---|---|
-| `Flytrap/FlytrapApp.swift` | `NSApplicationDelegate`; status item, floating panel, hotkey + escape monitors, transcription delegate. |
-| `Flytrap/AppState.swift` | `@MainActor` `ObservableObject` coordinating the active session, dictation state, idle/auto-close timers, draft persistence. |
-| `Flytrap/Models/CaptureSession.swift`<br>`Flytrap/Models/CaptureItem.swift` | Codable session + entry types. `toMarkdown(title:)` is the producer side of the on-disk format. |
-| `Flytrap/Services/VaultWriter.swift` | Writes to `<vault>/Captures/YYYY-MM-DD.md`; new-file vs. append decision; copies media into `attachments/`. |
-| `Flytrap/Services/TranscriptionService.swift` | Wraps `SFSpeechRecognizer` + `AVAudioEngine` with throttled RMS audio-level events for the waveform UI. |
-| `Flytrap/Services/HotkeyManager.swift` | Carbon `EventHotKey` registration via the [HotKey](https://github.com/soffes/HotKey) package. |
-| `Flytrap/Services/ClaudeService.swift` | Minimal `URLSession` client for Anthropic's `claude-haiku-4-5-20251001` cleanup endpoint. |
-| `Flytrap/Helpers/Settings.swift` | `UserDefaults` accessors and the one-shot legacy-Zoidberg-defaults migration. |
-| `Flytrap/Helpers/Permissions.swift` | Wrappers for Speech Recognition and Accessibility status checks. |
-| `Flytrap/Helpers/EscapeKeyMonitor.swift` | Tap-vs-hold escape key monitor for close-vs-discard semantics. |
-| `Flytrap/Views/` | SwiftUI views for the capture panel, settings, audio waveform, toasts. |
+以 Claude Code 为例：
 
-## Repository layout
-
-```
-.
-├── Flytrap/                        # SwiftPM target
-│   ├── FlytrapApp.swift
-│   ├── AppState.swift
-│   ├── Info.plist
-│   ├── Models/
-│   ├── Services/
-│   ├── Helpers/
-│   ├── Views/
-│   ├── Flytrap.icns                # bundled app icon
-│   ├── MenubarIcon.png             # bundled menu-bar template @1x
-│   └── MenubarIcon@2x.png          # bundled menu-bar template @2x
-├── FlytrapTests/                   # XCTest target (run via `swift test`)
-├── Flytrap.xcodeproj/
-├── Package.swift                   # SwiftPM manifest (mirrors xcodeproj)
-├── assets/                         # icon source artwork + regen runbooks
-│   ├── Flytrap.png                 # 2048×2048 master for the .icns
-│   ├── Flytrap-Menubar.png         # menu-bar silhouette master
-│   ├── icon-readme.png             # 256×256 README display icon
-│   └── README.md                   # how to regenerate the bundled images
-└── docs/
-    ├── plans/                      # implementation plans
-    └── specs/                      # original design notes
+```bash
+claude mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-mcp
 ```
 
-## History
+设置的"高级"页可以一键复制这条命令的路径。
 
-Flytrap was originally a fork of [malecks/zoidberg](https://github.com/malecks/zoidberg) called "Zoidberg." It was renamed and migrated to an independent personal repository on 2026-04-29; the rename plan and execution log live in [`docs/plans/2026-04-29-rename-zoidberg-to-flytrap.md`](docs/plans/2026-04-29-rename-zoidberg-to-flytrap.md).
+## 隐私
 
-## License
+- 记忆只存在你选的文件夹里，结绳不上传任何内容。
+- 只有点"AI 整理"时，原话才会发给你在设置里填的模型接口。想完全不出本机，就用本机模型。
+- 接口密钥存在 macOS 钥匙串里，不写进设置文件或记忆库。
 
-[MIT](LICENSE).
+## 开发
 
-This project began as a fork of [malecks/zoidberg](https://github.com/malecks/zoidberg). The upstream repository has no explicit license file; this fork is published under MIT in good faith with attribution to the original author. If you are malecks or representing the original author and would like this arrangement changed, please open an issue.
+```bash
+bash scripts/test.sh                        # 跑测试
+bash scripts/build-app.sh                   # 打包 build/Knot.app
+KNOT_DEBUG_GALLERY_DIR=/tmp/knot-gallery \
+  build/Knot.app/Contents/MacOS/Knot        # 离屏渲染所有状态和主题的截图，不碰真实记忆库
+```
 
-The Venus flytrap artwork in `assets/` is original to this repo, not derived from upstream.
+每次重新打包后，macOS 会把它当成新应用，重新询问文件夹权限。在本机建一个自签名证书就能固定签名，以后不再重复询问（只在本机有效，不能用来分发）：
+
+```bash
+bash scripts/create-local-signing-identity.sh
+```
+
+建好后 `build-app.sh` 会自动用它签名。第一次签名时，系统会问是否允许 codesign 使用这个密钥，点"始终允许"。
+
+主要代码：
+
+```
+KnotCore/        记忆的读写、索引、搜索、模型客户端、提示词（不依赖界面）
+KnotMCPCore/     MCP 工具实现
+KnotMCP/         knot-mcp 可执行文件
+Flytrap/KnotUI/  面板、设置窗口、主题
+Flytrap/         上游 Flytrap 的应用外壳（菜单栏、快捷键、听写），改动处标有 KNOT-HOOK
+packaging/       Info.plist、图标
+```
+
+## 来源与致谢
+
+结绳基于 [Flytrap](https://github.com/jakobtfaber/flytrap)（作者 Jakob Faber，MIT 许可）改造而来，沿用了它的菜单栏外壳、全局快捷键和语音听写；Flytrap 本身源自 [malecks/zoidberg](https://github.com/malecks/zoidberg)。
+
+由于重构较多（记忆整理流程、存储格式、界面和主题都是重写的），这个仓库没有以 GitHub fork 的形式发布，而是单独建仓；原项目的提交历史完整保留在本仓库里。部分目录和类型仍沿用上游的 `Flytrap` 名字，方便以后对照上游。
+
+## 许可
+
+[MIT](LICENSE)。保留了 Flytrap 原作者的版权声明。

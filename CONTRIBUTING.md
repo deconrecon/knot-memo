@@ -1,49 +1,23 @@
-# Contributing
+# 参与贡献 / Contributing
 
-PRs are welcome. This is a personal-use app, so the bar is "would Jakob want this in his own daily workflow?", not "does this serve a wide user base?". Small focused changes land fastest.
+欢迎提 Issue 和 PR。这是作者自用的小工具，小而专注的改动最容易合入。
 
-## Before you open a PR
-
-Run the test suite. Both invocations should print a passing summary:
+## 提交 PR 之前
 
 ```bash
-swift test
+bash scripts/test.sh        # 跑测试（只装了 Command Line Tools 也能跑）
+bash scripts/build-app.sh   # 打包成 build/Knot.app
 ```
 
-```bash
-xcodebuild \
-  -project Flytrap.xcodeproj \
-  -scheme Flytrap \
-  -configuration Release \
-  -derivedDataPath build \
-  CODE_SIGN_IDENTITY="-" \
-  CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGNING_ALLOWED=NO \
-  build
-```
+用完整 Xcode 的话，直接 `swift test` 也可以。
 
-CI will run both on push, but it's faster to find issues locally first.
+## 约定
 
-## Code conventions
+- 界面文字都走 `KnotCore/I18n/L10n.swift`，中英文都要有。
+- 改动上游 Flytrap 的文件时，在改动处标注 `// KNOT-HOOK`，方便以后对照上游。
+- 测试和文档只用通用示例，不写真实的人名、路径、主机名、邮箱和密钥。
+- 界面改动请附截图。离屏渲染全部状态：`KNOT_DEBUG_GALLERY_DIR=/tmp/knot-gallery build/Knot.app/Contents/MacOS/Knot`。
 
-- Match the surrounding style. Most of the codebase is SwiftUI/AppKit hybrid with `@MainActor` isolation; if you're adding async work, prefer `MainActor.assumeIsolated { ... }` over `Task { @MainActor in ... }` inside Timer / completion-handler callbacks (see `AppState.swift` for the canonical pattern; the `Task` form trips Swift 6 strict concurrency).
-- Don't change the on-disk format of daily notes (`<vault>/Captures/YYYY-MM-DD.md`). The exact format — `\n---\n\n` separator, `## H:mm a` time heading, `![[attachments/X|500]]` Obsidian wikilinks for media — is a contract with downstream consumers (Obsidian itself, and at least one author's Python pipeline). If you want to evolve it, open an issue first to discuss.
-- Tests live in `FlytrapTests/`. New behaviour should land with new tests. Bugfixes should land with a regression test that fails on `main` and passes with the fix.
+---
 
-## What's likely to be merged
-
-- Bugfixes (especially with a failing-test repro)
-- New `CaptureItem` types (e.g. PDFs, audio files) with bundled-resource / serialization support
-- Modernizations of the inherited Zoidberg patterns (e.g. `MainActor.assumeIsolated` rewrites, replacing Carbon `RegisterEventHotKey` with the modern `KeyboardShortcuts` API, etc.)
-- macOS-version-specific UI polish (Tahoe / Sequoia behaviours)
-
-## What's unlikely to land without discussion first
-
-- New external dependencies. The dep graph is one package (`soffes/HotKey`) on purpose.
-- Anything that replaces `UserDefaults` with a heavier persistence layer.
-- Cross-platform ports (Linux/Windows). The app is intentionally macOS-only.
-- Asset-catalog migrations. The current `PBXResourcesBuildPhase` + loose `.icns` / `MenubarIcon{,@2x}.png` setup works with both `xcodebuild` and SwiftPM; an Asset Catalog would only work with `xcodebuild`.
-
-## Reporting bugs / requesting features
-
-GitHub Issues. For security issues, see [`SECURITY.md`](SECURITY.md) — please don't file those publicly.
+Issues and PRs are welcome; small, focused changes land fastest. Run `bash scripts/test.sh` and `bash scripts/build-app.sh` before opening a PR, keep all UI strings in `L10n.swift` (Chinese and English), mark edits to upstream Flytrap files with `// KNOT-HOOK`, use only generic examples in tests and docs, and attach screenshots for UI changes.

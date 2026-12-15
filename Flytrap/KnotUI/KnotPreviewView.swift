@@ -19,6 +19,7 @@ struct KnotPreviewView: View {
 
     @FocusState private var focusedField: FieldFocus?
     @State private var isBodyFocused: Bool = false
+    @State private var bodyLayoutRevision: Int = 0 // KNOT-HOOK: bumps while an input method composes
     @State private var isAddingTag: Bool = false
     @State private var newTagText: String = ""
     @State private var categoryMenuTriggerCount: Int = 0
@@ -130,26 +131,22 @@ struct KnotPreviewView: View {
                 }
 
             // Body (14pt, 1.65 line height, borderless transparent multiline editor)
-            ZStack(alignment: .topLeading) {
-                if context.draft.body.isEmpty {
-                    Text(settings.t(.bodyPlaceholder))
-                        .font(.system(size: 14))
-                        .foregroundColor(theme.text2)
-                        .allowsHitTesting(false)
-                }
-
-                CapturePanelTextView(
-                    text: bodyBinding,
-                    fontSize: 14,
-                    lineHeightMultiple: 1.65,
-                    minLines: 2,
-                    maxLines: 12,
-                    textColor: theme.textNS,
-                    insertionPointColor: theme.accentNS,
-                    onFocusChange: { isBodyFocused = $0 }
-                )
-                .frame(maxWidth: .infinity)
-            }
+            // KNOT-HOOK: in-view placeholder and input-method relayout, as in the composing field
+            CapturePanelTextView(
+                text: bodyBinding,
+                fontSize: 14,
+                lineHeightMultiple: 1.65,
+                minLines: 2,
+                maxLines: 12,
+                textColor: theme.textNS,
+                insertionPointColor: theme.accentNS,
+                onFocusChange: { isBodyFocused = $0 },
+                placeholder: settings.t(.bodyPlaceholder),
+                placeholderColor: theme.text2NS,
+                layoutRevision: bodyLayoutRevision,
+                onLayoutInvalidated: { bodyLayoutRevision &+= 1 }
+            )
+            .frame(maxWidth: .infinity)
             .padding(.top, 2)
             .padding(.bottom, 2)
             .overlay(alignment: .bottom) {

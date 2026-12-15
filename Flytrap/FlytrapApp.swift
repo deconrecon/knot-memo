@@ -44,8 +44,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let transcriptionService = MacOSDictationService()
     private let escapeMonitor = EscapeKeyMonitor()
     private var editKeyMonitor: Any?
+    private var outsideClickMonitor: Any? // KNOT-HOOK
+    private var appActivateObserver: NSObjectProtocol? // KNOT-HOOK
+    private var outsideLeftMouseDownLocation: NSPoint? // KNOT-HOOK
+    private var outsideLeftMouseDownHadIME: Bool = false // KNOT-HOOK
 
     private var isPanelVisible: Bool { panel?.isVisible ?? false }
+    // KNOT-HOOK: true when the panel's active text view has uncommitted IME marked text
+    private var panelHasMarkedText: Bool {
+        (panel?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppSettings.migrateLegacyDefaultsIfNeeded()
@@ -273,6 +281,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // KNOT-HOOK: developer aid — show the panel, compose IME marked text, and capture empty / marked / committed
+        // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_MARKED_TEXT are set)
+        if KnotDebugSnapshot.directory != nil,
+           let markedText = ProcessInfo.processInfo.environment["KNOT_DEBUG_MARKED_TEXT"],
+           !markedText.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                if !self.isPanelVisible { self.showPanel() }
+                let focusEditor: () -> EditableTextView? = { [weak self] in
+                    guard let self,
+                          let contentView = self.panel.contentView,
+                          let textView = self.findEditableTextView(in: contentView) else {
+                        return nil
+                    }
+                    if self.panel.firstResponder !== textView {
+                        self.panel.makeFirstResponder(textView)
+                    }
+                    return textView
+                }
+                _ = focusEditor()
+                let utf16Length = (markedText as NSString).length
+                let steps: [(TimeInterval, String, () -> Void)] = [
+                    (0.4, "ime-0-empty", {
+                        _ = focusEditor()
+                    }),
+                    (1.6, "ime-1-marked", {
+                        guard let textView = focusEditor() else { return }
+                        textView.setMarkedText(
+                            markedText,
+                            selectedRange: NSRange(location: utf16Length, length: 0),
+                            replacementRange: NSRange(location: NSNotFound, length: 0)
+                        )
+                    }),
+                    (2.8, "ime-2-committed", {
+                        guard let textView = focusEditor() else { return }
+                        textView.unmarkText()
+                        textView.didChangeText()
+                    }),
+                ]
+                for (delay, label, action) in steps {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        action()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                            KnotDebugSnapshot.captureVisibleWindows(label: label)
+                        }
+                    }
+                }
+            }
+        }
+
         // KNOT-HOOK: developer aid — open Settings and capture every tab
         // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_OPEN_SETTINGS=1 are set)
         if KnotDebugSnapshot.directory != nil,
@@ -338,7 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || event.charactersIgnoringModifiers == "\n"
                 || event.charactersIgnoringModifiers == "\u{03}"
 
-            // KNOT-HOOK: Find mode key bindings (Cmd+1, Cmd+F, Up/Down, Return, Cmd+C, Cmd+Shift+C, and text editing)
+            // KNOT-HOOK: Find mode key bindings (Cmd+1, Cmd+F, Up/Down, Return, Cmd+C, Cmd+Shift+C, Cmd+Delete, and text editing)
             if self.appState.knotFindController.isActive {
                 let chars = event.charactersIgnoringModifiers?.lowercased()
                 let activeTextView = self.panel.firstResponder as? NSTextView
@@ -364,6 +422,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         }
                     }
                     return event
+                }
+
+                // KNOT-HOOK: Cmd+Delete in Find mode requests two-step deletion of the selected memory
+                if mods == .command, event.keyCode == 51, !hasIME {
+                    self.appState.knotFindController.requestDeleteSelected()
+                    return nil
                 }
 
                 if mods == .command, let chars {
@@ -700,6 +764,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
+        startOutsideDismissal() // KNOT-HOOK
         appState.openCount += 1
 
         // Make the active input the first responder for typing / Fn dictation support
@@ -727,7 +792,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // KNOT-HOOK: dismiss the panel on outside click or app switch while tolerating drags and IME clicks
+    private func startOutsideDismissal() {
+        outsideLeftMouseDownLocation = nil
+        outsideLeftMouseDownHadIME = false
+
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleOutsideMouseEvent(event)
+                }
+            }
+        }
+
+        if appActivateObserver == nil {
+            appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    self?.handleWorkspaceDidActivate(notification)
+                }
+            }
+        }
+    }
+
+    // KNOT-HOOK: remove outside-click and app-activation observers (safe to call repeatedly)
+    private func stopOutsideDismissal() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if let observer = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appActivateObserver = nil
+        }
+        outsideLeftMouseDownLocation = nil
+        outsideLeftMouseDownHadIME = false
+    }
+
+    // KNOT-HOOK: distinguish outside clicks (< 6pt) from drags and ignore clicks while IME has marked text
+    private func handleOutsideMouseEvent(_ event: NSEvent) {
+        guard isPanelVisible else { return }
+        switch event.type {
+        case .leftMouseDown:
+            outsideLeftMouseDownLocation = NSEvent.mouseLocation
+            outsideLeftMouseDownHadIME = panelHasMarkedText
+        case .leftMouseUp:
+            defer {
+                outsideLeftMouseDownLocation = nil
+                outsideLeftMouseDownHadIME = false
+            }
+            guard let downLocation = outsideLeftMouseDownLocation,
+                  !outsideLeftMouseDownHadIME else {
+                return
+            }
+            let upLocation = NSEvent.mouseLocation
+            let dx = upLocation.x - downLocation.x
+            let dy = upLocation.y - downLocation.y
+            let distance = (dx * dx + dy * dy).squareRoot()
+            if distance < 6 {
+                hidePanel()
+            }
+        case .rightMouseDown, .otherMouseDown:
+            if !panelHasMarkedText {
+                hidePanel()
+            }
+        default:
+            break
+        }
+    }
+
+    // KNOT-HOOK: dismiss when switching to another app (Cmd+Tab / Dock), deferring if left mouse button is down
+    private func handleWorkspaceDidActivate(_ notification: Notification) {
+        guard isPanelVisible else { return }
+        guard let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              activatedApp != NSRunningApplication.current else {
+            return
+        }
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            return
+        }
+        hidePanel()
+    }
+
     private func hidePanel() {
+        stopOutsideDismissal() // KNOT-HOOK
+        guard isPanelVisible else { return } // KNOT-HOOK
         isPanelShownForStatusIcon = false // KNOT-HOOK
         updateStatusItemIcon() // KNOT-HOOK
         if transcriptionService.isListening {
@@ -853,6 +1007,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        // KNOT-HOOK: we keep our own strong reference (settingsWindow). A window built with
+        // init(contentRect:…) is released on close by default, so closing it released it twice
+        // and crashed in -[_NSWindowTransformAnimation dealloc] after the close animation.
+        window.isReleasedWhenClosed = false
         window.title = knotSettings.t(.settingsTitle)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden

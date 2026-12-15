@@ -54,6 +54,14 @@ public protocol LLMTransport: Sendable {
 public final class URLSessionTransport: LLMTransport, @unchecked Sendable {
     private let session: URLSession
 
+    // KNOT-HOOK
+    public static var defaultUserAgent: String {
+        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let trimmed = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let version = trimmed.isEmpty ? "0.1.0" : trimmed
+        return "Knot/\(version)"
+    }
+
     public init(session: URLSession = .shared) {
         self.session = session
     }
@@ -67,6 +75,11 @@ public final class URLSessionTransport: LLMTransport, @unchecked Sendable {
         urlRequest.timeoutInterval = request.timeoutInterval
         for (key, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: key)
+        }
+        // KNOT-HOOK
+        let hasUserAgent = request.headers.keys.contains { $0.lowercased() == "user-agent" }
+        if !hasUserAgent {
+            urlRequest.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         }
 
         do {

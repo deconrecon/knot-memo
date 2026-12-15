@@ -42,6 +42,30 @@ public struct StoredMemoryEntry: Equatable, Sendable {
     }
 }
 
+/// Result of moving one memory to the Trash (see `MemoryStore.trashMemoryAndRebuildIndex`).
+public struct TrashMemoryResult: Sendable {
+    public let relativePath: String
+    /// Attachments under `assets/` that only this memory used and that were moved to the Trash too.
+    public let trashedAttachmentPaths: [String]
+    /// Set when the memory was trashed but rebuilding `INDEX.md` failed.
+    public let indexError: Error?
+
+    public var didRebuildIndex: Bool { indexError == nil }
+}
+
+public enum MemoryTrashError: Error, LocalizedError, Equatable, Sendable {
+    /// The path is not a memory file inside a category folder of the root.
+    case invalidPath(String)
+    case notFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPath(let path): return "Not a memory file: \(path)"
+        case .notFound(let path): return "Memory file not found: \(path)"
+        }
+    }
+}
+
 /// Manages saving, naming, deduplicating, attachment import, and reading Markdown memories.
 public final class MemoryStore: @unchecked Sendable {
     public let rootDirectory: URL
@@ -263,6 +287,105 @@ public final class MemoryStore: @unchecked Sendable {
         }
 
         return deleted
+    }
+
+    /// Moves one memory (`<category>/<file>.md`) to the Trash, then any attachments under `assets/`
+    /// that no other memory references, and rebuilds `INDEX.md`. Trashing (rather than deleting)
+    /// keeps the files recoverable. `trash` is injectable so tests do not touch the user's Trash.
+    public func trashMemoryAndRebuildIndex(
+        relativePath: String,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        indexBuilder: IndexBuilder? = nil,
+        trash: ((URL) throws -> Void)? = nil
+    ) throws -> TrashMemoryResult {
+        let moveToTrash: (URL) throws -> Void = trash ?? { [fileManager] url in
+            try fileManager.trashItem(at: url, resultingItemURL: nil)
+        }
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            guard fileManager.fileExists(atPath: noteURL.path) else {
+                throw MemoryTrashError.notFound(relativePath)
+            }
+            let noteContent = (try? String(contentsOf: noteURL, encoding: .utf8)) ?? ""
+            try moveToTrash(noteURL)
+
+            // Attachments are linked as `../assets/YYYY-MM/name.ext` (spaces encoded as %20).
+            var trashedAttachments: [String] = []
+            let candidates = Self.referencedAttachmentPaths(in: noteContent)
+            if !candidates.isEmpty {
+                let remainingContents = try loadAllRawMarkdownContents()
+                let canonicalRoot = rootDirectory.standardizedFileURL.path
+                for path in candidates {
+                    let encoded = path.replacingOccurrences(of: " ", with: "%20")
+                    let stillUsed = remainingContents.contains { $0.contains(path) || $0.contains(encoded) }
+                    guard !stillUsed else { continue }
+                    let url = rootDirectory.appendingPathComponent(path, isDirectory: false).standardizedFileURL
+                    guard url.path.hasPrefix(canonicalRoot + "/assets/"),
+                          fileManager.fileExists(atPath: url.path) else { continue }
+                    try moveToTrash(url)
+                    trashedAttachments.append(path)
+                }
+            }
+
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            } catch {
+                capturedIndexError = error
+            }
+            return TrashMemoryResult(
+                relativePath: relativePath,
+                trashedAttachmentPaths: trashedAttachments,
+                indexError: capturedIndexError
+            )
+        }
+    }
+
+    /// Accepts only `<category>/<file>.md` inside the root: no `..`, no absolute paths, not the
+    /// root-level INDEX.md / AGENTS.md, not inside `assets/` or hidden folders.
+    private func validatedMemoryURL(relativePath: String) throws -> URL {
+        let rel = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2,
+              !rel.hasPrefix("/"),
+              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              !parts[0].hasPrefix("."),
+              parts[0].lowercased() != "assets",
+              parts[1].lowercased().hasSuffix(".md") else {
+            throw MemoryTrashError.invalidPath(relativePath)
+        }
+        let url = rootDirectory.appendingPathComponent(rel, isDirectory: false).standardizedFileURL
+        let canonicalRoot = rootDirectory.standardizedFileURL.path
+        guard url.path.hasPrefix(canonicalRoot + "/") else {
+            throw MemoryTrashError.invalidPath(relativePath)
+        }
+        return url
+    }
+
+    /// `assets/…` paths linked from a memory's Markdown (`](../assets/…)` or `](assets/…)`), decoded.
+    static func referencedAttachmentPaths(in markdown: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"\]\((?:\.\./)?(assets/[^)\s]+)\)"#) else {
+            return []
+        }
+        let range = NSRange(markdown.startIndex..<markdown.endIndex, in: markdown)
+        var seen: Set<String> = []
+        var paths: [String] = []
+        for match in regex.matches(in: markdown, range: range) {
+            guard let r = Range(match.range(at: 1), in: markdown) else { continue }
+            let raw = String(markdown[r])
+            let decoded = raw.removingPercentEncoding ?? raw.replacingOccurrences(of: "%20", with: " ")
+            guard !decoded.contains(".."), seen.insert(decoded).inserted else { continue }
+            paths.append(decoded)
+        }
+        return paths
     }
 
     private struct PlannedSaveTarget {

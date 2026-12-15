@@ -15,6 +15,7 @@ final class KnotFindController: ObservableObject {
     @Published var query: String = "" {
         didSet {
             guard !isApplyingDebugState, oldValue != query else { return }
+            clearPendingDelete(clearHintToast: true)
             if isActive {
                 scheduleSearch(debounced: true, preserveSelectionPath: false)
             }
@@ -23,13 +24,20 @@ final class KnotFindController: ObservableObject {
     @Published var selectedCategory: String? = nil {
         didSet {
             guard !isApplyingDebugState, oldValue != selectedCategory else { return }
+            clearPendingDelete(clearHintToast: true)
             if isActive {
                 scheduleSearch(debounced: false, preserveSelectionPath: false)
             }
         }
     }
     @Published private(set) var results: [MemorySearchResult] = []
-    @Published var selectedIndex: Int = 0
+    @Published var selectedIndex: Int = 0 {
+        didSet {
+            guard !isApplyingDebugState, oldValue != selectedIndex else { return }
+            clearPendingDelete(clearHintToast: true)
+        }
+    }
+    @Published private(set) var pendingDeletePath: String? = nil
     @Published private(set) var snapshot: [StoredMemoryEntry] = []
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var hasLoadedSnapshot: Bool = false
@@ -53,6 +61,9 @@ final class KnotFindController: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var searchGeneration: Int = 0
     private var toastTimer: Timer?
+    private var pendingDeleteTimer: Timer?
+    private var isDeleting: Bool = false
+    private var preferredIndexAfterReload: Int? = nil
     private var rootDirectoryObserver: AnyCancellable?
     private var isApplyingDebugState: Bool = false
 
@@ -116,6 +127,7 @@ final class KnotFindController: ObservableObject {
         if let selectedCategory, !settingsStore.taxonomy.categoryNames.contains(selectedCategory) {
             self.selectedCategory = nil
         }
+        clearPendingDelete()
         clearToast()
         isActive = true
         requestSearchFocus(selectAll: true)
@@ -129,6 +141,7 @@ final class KnotFindController: ObservableObject {
         guard isActive else { return }
         searchTask?.cancel()
         searchTask = nil
+        clearPendingDelete()
         clearToast()
         isActive = false
         onDidLeave?(false)
@@ -187,11 +200,84 @@ final class KnotFindController: ObservableObject {
         showToast(settingsStore.t(.findCopiedPath), isError: false)
     }
 
+    func requestDeleteSelected() {
+        guard !isDeleting, let result = selectedResult else { return }
+        let targetPath = result.relativePath
+        if pendingDeletePath == targetPath {
+            let deletedIndex = selectedIndex
+            clearPendingDelete(clearHintToast: false)
+            performDelete(relativePath: targetPath, originalIndex: deletedIndex)
+        } else {
+            clearPendingDelete(clearHintToast: false)
+            pendingDeletePath = targetPath
+            showToast(settingsStore.t(.findDeleteConfirmHint), isError: false, duration: 4.0)
+            pendingDeleteTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.clearPendingDelete(clearHintToast: true)
+                }
+            }
+        }
+    }
+
+    private func performDelete(relativePath: String, originalIndex: Int) {
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+
+        let taxonomySnapshot = settingsStore.taxonomy
+        let languageSnapshot = settingsStore.resolvedLanguage
+        isDeleting = true
+
+        Task { [weak self] in
+            let outcome: Result<TrashMemoryResult, Error> = await Task.detached(priority: .userInitiated) {
+                let store = MemoryStore(rootDirectory: rootURL)
+                return Result {
+                    try store.trashMemoryAndRebuildIndex(
+                        relativePath: relativePath,
+                        taxonomy: taxonomySnapshot,
+                        language: languageSnapshot
+                    )
+                }
+            }.value
+
+            guard let self else { return }
+            self.isDeleting = false
+
+            switch outcome {
+            case .success(let trashResult):
+                if trashResult.indexError != nil {
+                    self.showToast(self.settingsStore.t(.findDeletedIndexFailedToast), isError: true)
+                } else {
+                    self.showToast(self.settingsStore.t(.findDeletedToast), isError: false)
+                }
+                self.preferredIndexAfterReload = originalIndex
+                self.reloadSnapshot()
+            case .failure(let error):
+                self.showToast(
+                    self.settingsStore.tf(.findDeleteFailed, error.localizedDescription),
+                    isError: true
+                )
+            }
+        }
+    }
+
+    private func clearPendingDelete(clearHintToast: Bool = false) {
+        pendingDeleteTimer?.invalidate()
+        pendingDeleteTimer = nil
+        let hadPending = pendingDeletePath != nil
+        pendingDeletePath = nil
+        if clearHintToast && hadPending && toastMessage == settingsStore.t(.findDeleteConfirmHint) {
+            clearToast()
+        }
+    }
+
     func createNoteFromQuery() {
         let term = trimmedQuery
         guard !term.isEmpty else { return }
         searchTask?.cancel()
         searchTask = nil
+        clearPendingDelete()
         clearToast()
         isActive = false
         onCreateNoteFromQuery?(term)
@@ -210,6 +296,7 @@ final class KnotFindController: ObservableObject {
             snapshotByRelativePath = [:]
             results = []
             selectedIndex = 0
+            preferredIndexAfterReload = nil
             isLoading = false
             hasLoadedSnapshot = true
             return
@@ -237,10 +324,17 @@ final class KnotFindController: ObservableObject {
                     lookup[entry.relativePath] = entry
                 }
                 self.snapshotByRelativePath = lookup
+                let fallbackIndex = self.preferredIndexAfterReload
+                self.preferredIndexAfterReload = nil
                 if self.isActive {
-                    self.scheduleSearch(debounced: false, preserveSelectionPath: true)
+                    self.scheduleSearch(
+                        debounced: false,
+                        preserveSelectionPath: true,
+                        fallbackSelectedIndex: fallbackIndex
+                    )
                 }
             case .failure(let error):
+                self.preferredIndexAfterReload = nil
                 self.showToast(
                     self.settingsStore.tf(.findLoadFailed, error.localizedDescription),
                     isError: true
@@ -249,10 +343,17 @@ final class KnotFindController: ObservableObject {
         }
     }
 
-    private func scheduleSearch(debounced: Bool, preserveSelectionPath: Bool) {
+    private func scheduleSearch(
+        debounced: Bool,
+        preserveSelectionPath: Bool,
+        fallbackSelectedIndex: Int? = nil
+    ) {
         searchTask?.cancel()
         searchGeneration &+= 1
         let generation = searchGeneration
+        if !preserveSelectionPath {
+            preferredIndexAfterReload = nil
+        }
 
         guard isRootDirectoryConfigured else {
             results = []
@@ -294,8 +395,14 @@ final class KnotFindController: ObservableObject {
             if let prevPath = previousSelectedPath,
                let matchingIdx = computed.firstIndex(where: { $0.relativePath == prevPath }) {
                 self.selectedIndex = matchingIdx
+            } else if let fallback = fallbackSelectedIndex, !computed.isEmpty {
+                self.selectedIndex = min(max(fallback, 0), computed.count - 1)
             } else {
                 self.selectedIndex = 0
+            }
+            if let pending = self.pendingDeletePath,
+               pending != self.selectedResult?.relativePath {
+                self.clearPendingDelete(clearHintToast: true)
             }
         }
     }
@@ -309,12 +416,12 @@ final class KnotFindController: ObservableObject {
         toastIsError = false
     }
 
-    private func showToast(_ message: String, isError: Bool) {
+    private func showToast(_ message: String, isError: Bool, duration: TimeInterval? = nil) {
         toastMessage = message
         toastIsError = isError
         toastTimer?.invalidate()
-        let duration: TimeInterval = isError ? 5.0 : 2.2
-        toastTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+        let timeout = duration ?? (isError ? 5.0 : 2.2)
+        toastTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.clearToast()
             }
@@ -343,6 +450,11 @@ final class KnotFindController: ObservableObject {
         searchTask = nil
         toastTimer?.invalidate()
         toastTimer = nil
+        pendingDeleteTimer?.invalidate()
+        pendingDeleteTimer = nil
+        pendingDeletePath = nil
+        preferredIndexAfterReload = nil
+        isDeleting = false
 
         self.isActive = isActive
         self.query = query

@@ -230,6 +230,7 @@ struct KnotPanelShellView: View {
     @Environment(\.knotSolidGlassFallback) private var solidGlassFallback
 
     @State private var micHover: Bool = false
+    @State private var composingLayoutRevision: Int = 0 // KNOT-HOOK: bumps while an input method composes
     @State private var isModelTooltipVisible: Bool = false
     @State private var modelTooltipHoverTask: Task<Void, Never>? = nil
     @State private var thinkingStartedAt: Date = Date()
@@ -455,26 +456,22 @@ struct KnotPanelShellView: View {
 
     private func composingArea(attachments: [AttachmentRef]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .topLeading) {
-                if textInput.isEmpty {
-                    Text(settings.t(.inputPlaceholder))
-                        .font(.system(size: 15))
-                        .foregroundColor(theme.text2)
-                        .padding(.top, 1)
-                        .allowsHitTesting(false)
-                }
-
-                CapturePanelTextView(
-                    text: $textInput,
-                    fontSize: 15,
-                    lineHeightMultiple: 1.55,
-                    minLines: 1,
-                    maxLines: 10,
-                    textColor: theme.textNS,
-                    insertionPointColor: theme.accentNS
-                )
-                .frame(maxWidth: .infinity)
-            }
+            // KNOT-HOOK: the text view draws its own placeholder (aligned with typed text, hidden while
+            // an input method composes) and re-measures its height as marked text changes.
+            CapturePanelTextView(
+                text: $textInput,
+                fontSize: 15,
+                lineHeightMultiple: 1.55,
+                minLines: 1,
+                maxLines: 10,
+                textColor: theme.textNS,
+                insertionPointColor: theme.accentNS,
+                placeholder: settings.t(.inputPlaceholder),
+                placeholderColor: theme.text2NS,
+                layoutRevision: composingLayoutRevision,
+                onLayoutInvalidated: { composingLayoutRevision &+= 1 }
+            )
+            .frame(maxWidth: .infinity)
 
             if !attachments.isEmpty {
                 KnotFlowChipsLayout(spacing: 6, lineSpacing: 6) {
@@ -651,7 +648,7 @@ struct KnotPanelShellView: View {
 
     @ViewBuilder
     private var findFooter: some View {
-        if findController.selectedResult != nil {
+        if let selected = findController.selectedResult {
             KnotKeycapActionButton(
                 keycap: "↩",
                 label: settings.t(.findActionOpen),
@@ -668,6 +665,13 @@ struct KnotPanelShellView: View {
                 keycap: "⌘⇧C",
                 label: settings.t(.findActionCopyPath),
                 action: { findController.copySelectedPath() }
+            )
+
+            let isConfirmingDelete = findController.pendingDeletePath == selected.relativePath
+            KnotKeycapActionButton(
+                keycap: "⌘⌫",
+                label: settings.t(isConfirmingDelete ? .settingsCategoryConfirmDelete : .settingsCategoryDelete),
+                action: { findController.requestDeleteSelected() }
             )
         }
 

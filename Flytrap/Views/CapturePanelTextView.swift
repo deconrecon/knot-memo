@@ -31,6 +31,48 @@ final class EditableTextView: NSTextView {
             return super.performKeyEquivalent(with: event)
         }
     }
+
+    // KNOT-HOOK: placeholder drawn by the text view itself, with the same paragraph style as typed
+    // text, so it sits exactly where the first typed line will appear and disappears as soon as an
+    // input method starts composing (marked text is part of `string`).
+    var placeholderAttributedString: NSAttributedString? {
+        didSet { needsDisplay = true }
+    }
+
+    /// KNOT-HOOK: called whenever input-method marked text changes. Marked text does not post
+    /// `textDidChange`, so without this the height is not re-measured while composing.
+    var onMarkedTextChange: (() -> Void)?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, let placeholder = placeholderAttributedString else { return }
+        let origin = textContainerOrigin
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let rect = NSRect(
+            x: origin.x + padding,
+            y: origin.y,
+            width: max(0, bounds.width - origin.x * 2 - padding * 2),
+            height: bounds.height
+        )
+        placeholder.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        needsDisplay = true
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        needsDisplay = true
+        onMarkedTextChange?()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        needsDisplay = true
+        onMarkedTextChange?()
+    }
 }
 
 struct CapturePanelTextView: NSViewRepresentable {
@@ -43,6 +85,12 @@ struct CapturePanelTextView: NSViewRepresentable {
     var textColor: NSColor = .textColor
     var insertionPointColor: NSColor = .labelColor
     var onFocusChange: ((Bool) -> Void)? = nil
+    // KNOT-HOOK: in-view placeholder, and a relayout trigger for input-method composition.
+    // The owner bumps `layoutRevision` from `onLayoutInvalidated` so SwiftUI re-measures the height.
+    var placeholder: String? = nil
+    var placeholderColor: NSColor = .placeholderTextColor
+    var layoutRevision: Int = 0
+    var onLayoutInvalidated: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -98,6 +146,11 @@ struct CapturePanelTextView: NSViewRepresentable {
         scrollView.drawsBackground = false
         scrollView.autohidesScrollers = true
 
+        textView.placeholderAttributedString = makePlaceholder()
+        textView.onMarkedTextChange = { [weak coordinator = context.coordinator] in
+            coordinator?.markedTextDidChange()
+        }
+
         context.coordinator.textView = textView
         return scrollView
     }
@@ -115,6 +168,12 @@ struct CapturePanelTextView: NSViewRepresentable {
         textView.insertionPointColor = insertionPointColor
         textView.defaultParagraphStyle = makeParagraphStyle()
         textView.typingAttributes = makeAttributes()
+        if let editable = textView as? EditableTextView {
+            let newPlaceholder = makePlaceholder()
+            if editable.placeholderAttributedString != newPlaceholder {
+                editable.placeholderAttributedString = newPlaceholder
+            }
+        }
 
         if !textView.hasMarkedText() {
             if textView.string != text {
@@ -144,7 +203,10 @@ struct CapturePanelTextView: NSViewRepresentable {
         }
 
         let targetWidth = max(proposal.width ?? scrollView.bounds.width, 120)
-        let singleLineHeight = ceil(fontSize * lineHeightMultiple)
+        // KNOT-HOOK: one line is the font's default line height times the multiple (15pt → 27.9),
+        // not fontSize × multiple (24), so the field no longer jumps taller on the first keystroke.
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let singleLineHeight = ceil(layoutManager.defaultLineHeight(for: font) * lineHeightMultiple)
         let minHeight = singleLineHeight * CGFloat(max(minLines, 1))
         let maxHeight = singleLineHeight * CGFloat(max(maxLines, minLines))
 
@@ -168,7 +230,20 @@ struct CapturePanelTextView: NSViewRepresentable {
         if scrollView.hasVerticalScroller != needsScroll {
             scrollView.hasVerticalScroller = needsScroll
         }
+        // KNOT-HOOK: if the text view scrolled while it was briefly too short (e.g. marked text
+        // wrapped before the height caught up), bring the first line back once everything fits.
+        if !needsScroll, scrollView.contentView.bounds.origin.y != 0 {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
         return CGSize(width: targetWidth, height: clampedHeight)
+    }
+
+    private func makePlaceholder() -> NSAttributedString? {
+        guard let placeholder, !placeholder.isEmpty else { return nil }
+        var attributes = makeAttributes()
+        attributes[.foregroundColor] = placeholderColor
+        return NSAttributedString(string: placeholder, attributes: attributes)
     }
 
     private func applyAttributesToStorage(in textView: NSTextView) {
@@ -189,6 +264,12 @@ struct CapturePanelTextView: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
             textView.enclosingScrollView?.invalidateIntrinsicContentSize()
+        }
+
+        // KNOT-HOOK: re-measure while an input method composes (no textDidChange is posted then)
+        func markedTextDidChange() {
+            textView?.enclosingScrollView?.invalidateIntrinsicContentSize()
+            parent.onLayoutInvalidated?()
         }
 
         // KNOT-HOOK: notify SwiftUI views when focus enters/leaves the text view

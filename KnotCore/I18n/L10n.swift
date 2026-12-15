@@ -316,6 +316,12 @@ public enum L10n: String, CaseIterable, Sendable {
     case findCopiedPath = "已复制路径"
     case findLoadFailed = "读取记忆失败：%@"
 
+    // Find mode deletion (C4)
+    case findDeleteConfirmHint = "再按一次 ⌘⌫ 移到废纸篓"
+    case findDeletedToast = "已移到废纸篓"
+    case findDeletedIndexFailedToast = "已移到废纸篓，但索引更新失败"
+    case findDeleteFailed = "删除失败：%@"
+
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
         switch self {
@@ -571,6 +577,11 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findCopiedBody: return "Copied body"
         case .findCopiedPath: return "Copied path"
         case .findLoadFailed: return "Failed to load memories: %@"
+
+        case .findDeleteConfirmHint: return "Press ⌘⌫ again to move to Trash"
+        case .findDeletedToast: return "Moved to Trash"
+        case .findDeletedIndexFailedToast: return "Moved to Trash, but failed to update index"
+        case .findDeleteFailed: return "Delete failed: %@"
         }
     }
 

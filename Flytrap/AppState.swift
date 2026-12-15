@@ -20,8 +20,9 @@ final class AppState: ObservableObject {
     /// If the user submits while dictation is still finalizing, defer until final transcript arrives.
     private var pendingSubmitAfterDictation: CaptureMode?
     private var pendingDictationFlushTimer: Timer?
-    // KNOT-HOOK: Knot flow controller and deferred secondary-submit flag
+    // KNOT-HOOK: Knot flow controller, find controller, and deferred secondary-submit flag
     let knotController = KnotFlowController(settingsStore: .shared)
+    let knotFindController = KnotFindController(settingsStore: .shared)
     private var pendingKnotSecondarySubmit = false
     @Published var isDragOver = false
     @Published var toastMessage: String?
@@ -61,9 +62,15 @@ final class AppState: ObservableObject {
         loadPersistedSession()
         recoverInterruptedAgentRuns()
         restoreNextFailedDraftIfEmpty()
-        // KNOT-HOOK: keep session text in sync when Knot resets or discards
+        // KNOT-HOOK: keep session text in sync when Knot resets or discards, and refresh Find snapshot on save
         knotController.onSyncTextToAppState = { [weak self] text in
             self?.syncTextFromKnot(text)
+        }
+        knotController.onMemorySaved = { [weak self] _ in
+            self?.knotFindController.reloadSnapshot()
+        }
+        knotFindController.onCreateNoteFromQuery = { [weak self] query in
+            self?.appendFindQueryToDraft(query)
         }
     }
 
@@ -208,6 +215,28 @@ final class AppState: ObservableObject {
             currentSession.addItem(item)
         }
         persistSession()
+    }
+
+    // KNOT-HOOK: append Find query onto a new line when composing already has text
+    private func appendFindQueryToDraft(_ query: String) {
+        let existing: String
+        if case .composing(let ctx) = knotController.state {
+            existing = ctx.rawInput
+        } else {
+            existing = currentTextContent()
+        }
+        let combined: String
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            combined = query
+        } else if existing.hasSuffix("\n") {
+            combined = existing + query
+        } else {
+            combined = existing + "\n" + query
+        }
+        syncTextFromKnot(combined)
+        if case .composing = knotController.state {
+            knotController.send(.updateInput(combined))
+        }
     }
 
     private func currentTextContent() -> String {

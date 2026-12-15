@@ -77,6 +77,7 @@ struct L10nAndConfigTests {
         #expect(config.rootDirectoryPath.isEmpty)
         #expect(config.baseURL.isEmpty)
         #expect(config.modelName.isEmpty)
+        #expect(config.thinkingMode == .off)
         #expect(config.disableThinking == true)
         #expect(config.timeoutSeconds == 120)
         #expect(config.maxGrillRounds == 2)
@@ -154,6 +155,7 @@ struct L10nAndConfigTests {
         #expect(decoded.rootDirectoryPath == "/tmp/sample-vault")
         #expect(decoded.baseURL == "https://api.example.com/v1")
         #expect(decoded.modelName == "example-model")
+        #expect(decoded.thinkingMode == .auto)
         #expect(decoded.disableThinking == false)
         #expect(decoded.timeoutSeconds == 90)
         #expect(decoded.maxGrillRounds == 1)
@@ -163,6 +165,88 @@ struct L10nAndConfigTests {
         #expect(decoded.launchAtLogin == true)
         #expect(decoded.enableLegacyAgentMode == false)
         #expect(decoded.appearance == .system) // key absent in older saved configs
+        #expect(decoded.theme == .paper) // key absent in older saved configs
+        #expect(decoded.enableDictation == false) // voice input stays off until the user turns it on
+    }
+
+    @Test("KnotConfig decodes theme with fallback to paper when missing or invalid")
+    func configThemeTolerantDecoding() throws {
+        // Missing theme key -> defaults to .paper while preserving other fields
+        let missingThemeJSON = """
+        {
+          "rootDirectoryPath": "/tmp/sample-vault",
+          "baseURL": "https://api.example.com/v1",
+          "modelName": "example-model",
+          "appearance": "dark"
+        }
+        """
+        let missingDecoded = try JSONDecoder().decode(KnotConfig.self, from: Data(missingThemeJSON.utf8))
+        #expect(missingDecoded.theme == .paper)
+        #expect(missingDecoded.rootDirectoryPath == "/tmp/sample-vault")
+        #expect(missingDecoded.baseURL == "https://api.example.com/v1")
+        #expect(missingDecoded.modelName == "example-model")
+        #expect(missingDecoded.appearance == .dark)
+
+        // Unknown theme value -> falls back to .paper while preserving other fields
+        let invalidThemeJSON = """
+        {
+          "rootDirectoryPath": "/tmp/sample-vault",
+          "modelName": "example-model",
+          "theme": "unknown-future-theme",
+          "timeoutSeconds": 180
+        }
+        """
+        let invalidDecoded = try JSONDecoder().decode(KnotConfig.self, from: Data(invalidThemeJSON.utf8))
+        #expect(invalidDecoded.theme == .paper)
+        #expect(invalidDecoded.rootDirectoryPath == "/tmp/sample-vault")
+        #expect(invalidDecoded.modelName == "example-model")
+        #expect(invalidDecoded.timeoutSeconds == 180)
+
+        // Valid themes round-trip cleanly
+        for theme in AppTheme.allCases {
+            let cfg = KnotConfig(rootDirectoryPath: "/tmp/sample-vault", theme: theme)
+            let roundTripped = try JSONDecoder().decode(KnotConfig.self, from: JSONEncoder().encode(cfg))
+            #expect(roundTripped.theme == theme)
+            #expect(roundTripped.rootDirectoryPath == "/tmp/sample-vault")
+        }
+    }
+
+    @Test("New C2 unified layout and theme L10n keys have non-empty Chinese and English strings")
+    func c2ThemeAndLayoutL10nKeysPresent() {
+        let keys: [L10n] = [
+            .modeCapture,
+            .actionOrganizeShort,
+            .actionSaveRawShort,
+            .statusOrganizing,
+            .actionSaveRawDirect,
+            .actionHideContinue,
+            .labelOriginalShort,
+            .grillingProgress,
+            .actionNextQuestion,
+            .actionOrganizeNow,
+            .suggestedCategoryChip,
+            .actionRecordNote,
+            .addTagPlaceholder,
+            .hintInlineEdit,
+            .removeTagHelp,
+            .bodyPlaceholder,
+            .statusSavingShort,
+            .settingsTheme,
+            .settingsThemePaper,
+            .settingsThemeRuler,
+            .settingsThemeClear,
+            .settingsThemePaperDesc,
+            .settingsThemeRulerDesc,
+            .settingsThemeClearDesc,
+        ]
+        for key in keys {
+            #expect(!key.text(.zhHans).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(!key.text(.en).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        #expect(L10n.grillingProgress.formatted(.zhHans, 2, 3) == "第 2 / 3 题")
+        #expect(L10n.grillingProgress.formatted(.en, 2, 3) == "Q 2 / 3")
+        #expect(L10n.suggestedCategoryChip.formatted(.zhHans, "健康") == "新类目：健康")
+        #expect(L10n.suggestedCategoryChip.formatted(.en, "Health") == "New: Health")
     }
 
     @Test("KnotConfig keeps saved values when keys are missing or hold unknown values")
@@ -186,6 +270,151 @@ struct L10nAndConfigTests {
         config.modelName = "example-model"
         let roundTripped = try JSONDecoder().decode(KnotConfig.self, from: JSONEncoder().encode(config))
         #expect(roundTripped == config)
+    }
+
+    @Test("KnotConfig decodes thinkingMode with legacy disableThinking compatibility and omits disableThinking on encode")
+    func configThinkingModeCompatibilityAndEncoding() throws {
+        // 1. Only disableThinking: true -> .off
+        let legacyTrue = try JSONDecoder().decode(
+            KnotConfig.self,
+            from: Data(#"{"disableThinking": true}"#.utf8)
+        )
+        #expect(legacyTrue.thinkingMode == .off)
+        #expect(legacyTrue.disableThinking == true)
+
+        // 2. Only disableThinking: false -> .auto
+        let legacyFalse = try JSONDecoder().decode(
+            KnotConfig.self,
+            from: Data(#"{"disableThinking": false}"#.utf8)
+        )
+        #expect(legacyFalse.thinkingMode == .auto)
+        #expect(legacyFalse.disableThinking == false)
+
+        // 3. Neither key -> .off
+        let neither = try JSONDecoder().decode(
+            KnotConfig.self,
+            from: Data(#"{"modelName": "example-model"}"#.utf8)
+        )
+        #expect(neither.thinkingMode == .off)
+        #expect(neither.disableThinking == true)
+
+        // 4. thinkingMode takes precedence over legacy disableThinking
+        let explicitMode = try JSONDecoder().decode(
+            KnotConfig.self,
+            from: Data(#"{"thinkingMode": "high", "disableThinking": true}"#.utf8)
+        )
+        #expect(explicitMode.thinkingMode == .high)
+        #expect(explicitMode.disableThinking == false)
+
+        // 5. Invalid thinkingMode value falls back to .off
+        let invalidMode = try JSONDecoder().decode(
+            KnotConfig.self,
+            from: Data(#"{"thinkingMode": "ultra", "disableThinking": false}"#.utf8)
+        )
+        #expect(invalidMode.thinkingMode == .off)
+        #expect(invalidMode.disableThinking == true)
+
+        // 6. All valid modes round-trip and encoding does not emit disableThinking
+        for mode in ThinkingMode.allCases {
+            let cfg = KnotConfig(modelName: "example-model", thinkingMode: mode)
+            let encoded = try JSONEncoder().encode(cfg)
+            let jsonObj = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            #expect(jsonObj["thinkingMode"] as? String == mode.rawValue)
+            #expect(jsonObj["disableThinking"] == nil)
+
+            let roundTripped = try JSONDecoder().decode(KnotConfig.self, from: encoded)
+            #expect(roundTripped.thinkingMode == mode)
+            #expect(roundTripped.disableThinking == (mode == .off))
+        }
+    }
+
+    @Test("C2b renamed UI strings remove 原样 and provide model/thinking L10n keys")
+    func c2bRenamedAndNewL10nKeys() {
+        for item in L10n.allCases {
+            #expect(!item.text(.zhHans).contains("原样"), "Unexpected '原样' in \(item)")
+        }
+
+        #expect(L10n.actionOrganizeShort.text(.zhHans) == "AI 整理")
+        #expect(L10n.actionOrganizeShort.text(.en) == "AI Organize")
+        #expect(L10n.actionSaveRawShort.text(.zhHans) == "直接存")
+        #expect(L10n.actionSaveRawShort.text(.en) == "Just Save")
+        #expect(L10n.actionSaveRawDirect.text(.zhHans) == "不等了，直接存")
+        #expect(L10n.actionSaveRawDirect.text(.en) == "Skip AI, Save")
+        #expect(L10n.saveRaw.text(.zhHans) == "直接保存原文")
+        #expect(L10n.saveRaw.text(.en) == "Save Original Text")
+        #expect(L10n.cancelAndSaveRaw.text(.zhHans) == "取消并保存原文")
+        #expect(L10n.cancelAndSaveRaw.text(.en) == "Cancel and Save Original")
+
+        let newKeys: [L10n] = [
+            .settingsSectionModel,
+            .modelNotConfigured,
+            .settingsThinking,
+            .settingsThinkingHint,
+            .thinkingModeOff,
+            .thinkingModeAuto,
+            .thinkingModeLow,
+            .thinkingModeMedium,
+            .thinkingModeHigh,
+        ]
+        for key in newKeys {
+            #expect(!key.text(.zhHans).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(!key.text(.en).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    @Test("C2c redesigned settings L10n keys have non-empty Chinese and English strings")
+    func c2cSettingsL10nKeysPresent() {
+        let keys: [L10n] = [
+            .settingsTabLibrary,
+            .settingsTabAI,
+            .settingsTabAdvanced,
+            .settingsColorScheme,
+            .settingsSectionUsage,
+            .settingsSummonKnot,
+            .settingsSummonKnotHint,
+            .settingsLaunchAtLoginLabel,
+            .settingsStorageLocation,
+            .settingsStorageLocationHint,
+            .settingsChangeFolder,
+            .settingsOpenInFinder,
+            .settingsNoFolderSelected,
+            .settingsCategoryDefaultTag,
+            .settingsCategoryConfirmDelete,
+            .settingsAddCategoryPlus,
+            .settingsCategoryFootnote,
+            .settingsSectionConnection,
+            .settingsSectionOrganize,
+            .settingsSecretKey,
+            .settingsSecretKeyPlaceholder,
+            .settingsClearShort,
+            .settingsManualModelInputEllipsis,
+            .settingsDone,
+            .settingsRefreshModelsHelp,
+            .settingsTestingShort,
+            .settingsConnectedElapsed,
+            .settingsMaxFollowUps,
+            .settingsMaxFollowUpsHint,
+            .settingsFollowUpsNone,
+            .settingsRequestTimeout,
+            .settingsTimeoutValue,
+            .settingsRebuildAction,
+            .settingsRebuildIndexHint,
+            .settingsLegacyAgentMode,
+            .settingsSectionMCP,
+            .settingsMCPCommand,
+            .settingsMCPCommandHint,
+            .settingsMCPNotInBuild,
+            .settingsCopy,
+            .settingsCopied,
+        ]
+        for key in keys {
+            #expect(!key.text(.zhHans).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(!key.text(.en).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        #expect(L10n.settingsConnectedElapsed.formatted(.zhHans, "1.2") == "已连通，用时 1.2 秒")
+        #expect(L10n.settingsConnectedElapsed.formatted(.en, "1.2") == "Connected in 1.2s")
+        #expect(L10n.settingsTimeoutValue.formatted(.zhHans, 120) == "120 秒")
+        #expect(L10n.settingsTimeoutValue.formatted(.en, 120) == "120 sec")
     }
 
     @Test("InMemoryKeychainStore saves, loads, updates, and deletes secrets")

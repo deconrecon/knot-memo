@@ -233,4 +233,95 @@ struct MemoryStoreTests {
         #expect(!content.contains("问："))
         #expect(!content.contains("答："))
     }
+
+    @Test("plannedRelativePath matches subsequent save relativePath including collision suffixes")
+    func plannedRelativePathMatchesSaveIncludingCollisions() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let date = fixedDate()
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { date },
+            timeZone: utcPlus8,
+            randomHex: { "a1b2" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let draft = MemoryDraft(
+            title: "2026-12-23 洗牙",
+            category: "生活",
+            tags: ["牙医"],
+            summary: "周三下午三点洗牙",
+            body: "周三下午三点去诊所洗牙。",
+            rawInput: "周三 牙医"
+        )
+
+        let planned1 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
+        let saved1 = try store.save(draft: draft, taxonomy: taxonomy)
+        #expect(planned1 == "生活/2026-12-15-2026-12-23 洗牙.md")
+        #expect(planned1 == saved1.relativePath)
+
+        let planned2 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
+        let saved2 = try store.save(draft: draft, taxonomy: taxonomy)
+        #expect(planned2 == "生活/2026-12-15-2026-12-23 洗牙-2.md")
+        #expect(planned2 == saved2.relativePath)
+
+        let planned3 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
+        let saved3 = try store.save(draft: draft, taxonomy: taxonomy)
+        #expect(planned3 == "生活/2026-12-15-2026-12-23 洗牙-3.md")
+        #expect(planned3 == saved3.relativePath)
+
+        // Unknown category falls back to Inbox consistently
+        let unknownCatDraft = MemoryDraft(
+            title: "",
+            category: "未知类目",
+            body: "内容",
+            rawInput: "内容"
+        )
+        let plannedFallback = store.plannedRelativePath(for: unknownCatDraft, taxonomy: taxonomy)
+        let savedFallback = try store.save(draft: unknownCatDraft, taxonomy: taxonomy)
+        #expect(plannedFallback == "收件箱/2026-12-15-未命名记忆.md")
+        #expect(plannedFallback == savedFallback.relativePath)
+    }
+
+    @Test("Imports pasted raw attachment data into assets/YYYY-MM/pasted-YYYYMMDD-HHmmss.<ext> with collision suffixes")
+    func importAttachmentFromData() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let date = fixedDate(day: 15, hour: 14, minute: 23, second: 1)
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { date },
+            timeZone: utcPlus8,
+            randomHex: { "cafe" }
+        )
+
+        let payload1 = Data([0x89, 0x50, 0x4E, 0x47, 0x01])
+        let payload2 = Data([0x89, 0x50, 0x4E, 0x47, 0x02])
+        let payload3 = Data([0x89, 0x50, 0x4E, 0x47, 0x03])
+
+        let ref1 = try store.importAttachment(data: payload1, fileExtension: "png")
+        let ref2 = try store.importAttachment(data: payload2, fileExtension: ".PNG")
+        let ref3 = try store.importAttachment(data: payload3, fileExtension: "png")
+
+        #expect(ref1.relativePath == "assets/2026-12/pasted-20261215-142301.png")
+        #expect(ref1.originalFilename == "pasted-20261215-142301.png")
+        #expect(ref1.isImage == true)
+
+        #expect(ref2.relativePath == "assets/2026-12/pasted-20261215-142301-2.png")
+        #expect(ref2.originalFilename == "pasted-20261215-142301-2.png")
+        #expect(ref2.isImage == true)
+
+        #expect(ref3.relativePath == "assets/2026-12/pasted-20261215-142301-3.png")
+        #expect(ref3.originalFilename == "pasted-20261215-142301-3.png")
+
+        let file1 = root.appendingPathComponent(ref1.relativePath)
+        let file2 = root.appendingPathComponent(ref2.relativePath)
+        let file3 = root.appendingPathComponent(ref3.relativePath)
+        #expect(try Data(contentsOf: file1) == payload1)
+        #expect(try Data(contentsOf: file2) == payload2)
+        #expect(try Data(contentsOf: file3) == payload3)
+    }
 }

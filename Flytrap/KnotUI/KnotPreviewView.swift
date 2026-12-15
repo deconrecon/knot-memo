@@ -2,261 +2,348 @@ import AppKit
 import KnotCore
 import SwiftUI
 
-/// Editable preview view (`preview` state) for title, category, tags, summary, and body,
-/// including fallback reason banner and AI-suggested new category creation.
+/// Borderless inline-editable preview view (`preview` state) with live relative path preview,
+/// category menu (clickable and ⌘L), tag chips (removable + ⌘T inline add), and theme-aware layout.
 struct KnotPreviewView: View {
     let context: KnotCore.PreviewContext
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var settings: KnotSettingsStore
 
-    @State private var tagsText: String = ""
+    @Environment(\.knotTheme) private var theme
+
+    private enum FieldFocus: Hashable {
+        case title
+        case summary
+        case newTag
+    }
+
+    @FocusState private var focusedField: FieldFocus?
+    @State private var isBodyFocused: Bool = false
+    @State private var isAddingTag: Bool = false
+    @State private var newTagText: String = ""
+    @State private var categoryMenuTriggerCount: Int = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if context.isFallback {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(KnotPanelColors.orange)
-                    Text(controller.fallbackBannerText(for: context.fallbackReason))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(KnotPanelColors.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.orange.opacity(0.12))
-                )
-            }
+        Group {
+            if theme.usesCardShell {
+                VStack(alignment: .leading, spacing: 0) {
+                    editorContent
+                        .padding(.top, 14)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                                .fill(theme.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                                .strokeBorder(theme.line, lineWidth: 0.5)
+                        )
+                        .padding(.top, 6)
+                        .padding(.horizontal, 6)
 
+                    metaAndActionRow
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    editorContent
+                    metaAndActionRow
+                }
+                .padding(.top, 17)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+            }
+        }
+        .onChange(of: controller.previewCategoryMenuSignal) { _, _ in
+            categoryMenuTriggerCount &+= 1
+        }
+        .onChange(of: controller.previewAddTagSignal) { _, _ in
+            isAddingTag = true
+            DispatchQueue.main.async {
+                focusedField = .newTag
+            }
+        }
+        .onChange(of: focusedField) { _, newValue in
+            if newValue != .newTag && isAddingTag && newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isAddingTag = false
+            }
+        }
+    }
+
+    // MARK: - Inline Borderless Editor Content
+
+    private var editorContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Fallback notice or save error above title
             if let saveError = context.lastSaveError, !saveError.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "xmark.octagon.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(KnotPanelColors.red)
-                    Text(settings.tf(.errorSaveFailed, saveError))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(KnotPanelColors.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                Text(settings.tf(.errorSaveFailed, saveError))
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if context.isFallback {
+                Text(controller.fallbackBannerText(for: context.fallbackReason))
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Title (18pt semibold, borderless)
+            TextField(settings.t(.titlePlaceholder), text: titleBinding)
+                .textFieldStyle(.plain)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(theme.text)
+                .tint(theme.accent)
+                .focused($focusedField, equals: .title)
+                .onSubmit {
+                    controller.send(.confirmSave)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.red.opacity(0.1))
+                .padding(.bottom, 2)
+                .overlay(alignment: .bottom) {
+                    if focusedField == .title {
+                        Rectangle()
+                            .fill(theme.line)
+                            .frame(height: 1)
+                    }
+                }
+
+            // Summary (13pt secondary, borderless single-line)
+            TextField(settings.t(.summaryPlaceholder), text: summaryBinding)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(theme.text2)
+                .tint(theme.accent)
+                .focused($focusedField, equals: .summary)
+                .onSubmit {
+                    controller.send(.confirmSave)
+                }
+                .padding(.bottom, 2)
+                .overlay(alignment: .bottom) {
+                    if focusedField == .summary {
+                        Rectangle()
+                            .fill(theme.line)
+                            .frame(height: 1)
+                    }
+                }
+
+            // Body (14pt, 1.65 line height, borderless transparent multiline editor)
+            ZStack(alignment: .topLeading) {
+                if context.draft.body.isEmpty {
+                    Text(settings.t(.bodyPlaceholder))
+                        .font(.system(size: 14))
+                        .foregroundColor(theme.text2)
+                        .allowsHitTesting(false)
+                }
+
+                CapturePanelTextView(
+                    text: bodyBinding,
+                    fontSize: 14,
+                    lineHeightMultiple: 1.65,
+                    minLines: 2,
+                    maxLines: 12,
+                    textColor: theme.textNS,
+                    insertionPointColor: theme.accentNS,
+                    onFocusChange: { isBodyFocused = $0 }
                 )
+                .frame(maxWidth: .infinity)
             }
-
-            // Title
-            fieldRow(label: settings.t(.previewTitleLabel)) {
-                TextField(settings.t(.titlePlaceholder), text: titleBinding)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(fieldBackground)
-            }
-
-            // Category + optional suggested new category button
-            fieldRow(label: settings.t(.previewCategoryLabel)) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Picker(settings.t(.previewCategoryLabel), selection: categoryBinding) {
-                            ForEach(availableCategoryNames, id: \.self) { name in
-                                Text(name).tag(name)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-
-                        if let suggested = context.draft.suggestedNewCategory, !suggested.isEmpty {
-                            Button(action: { controller.send(.acceptSuggestedCategory) }) {
-                                Text(settings.tf(.createSuggestedCategory, suggested))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(KnotPanelColors.cyan)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        Capsule()
-                                            .fill(KnotPanelColors.cyan.opacity(0.12))
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Spacer(minLength: 0)
-                    }
+            .padding(.top, 2)
+            .padding(.bottom, 2)
+            .overlay(alignment: .bottom) {
+                if isBodyFocused {
+                    Rectangle()
+                        .fill(theme.line)
+                        .frame(height: 1)
                 }
-            }
-
-            // Tags (comma-separated)
-            fieldRow(label: settings.t(.previewTagsLabel)) {
-                TextField(settings.t(.tagsPlaceholder), text: $tagsText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(fieldBackground)
-                    .onChange(of: tagsText) { _, newValue in
-                        let parsed = parseTags(newValue)
-                        if parsed != context.draft.tags {
-                            var updated = context.draft
-                            updated.tags = parsed
-                            controller.send(.updateDraft(updated))
-                        }
-                    }
-            }
-
-            // Summary
-            fieldRow(label: settings.t(.previewSummaryLabel)) {
-                TextField(settings.t(.summaryPlaceholder), text: summaryBinding)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(fieldBackground)
-            }
-
-            // Body (multi-line editable)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(settings.t(.previewBodyLabel))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-
-                TextEditor(text: bodyBinding)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(.primary)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
-                    .frame(minHeight: 110, maxHeight: 200)
-                    .background(fieldBackground)
             }
 
             if !context.attachments.isEmpty {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "paperclip")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(theme.text2)
                     Text(context.attachments.map(\.originalFilename).joined(separator: ", "))
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(theme.text2)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
                 }
             }
 
-            actionRow
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 16)
-        .padding(.bottom, 10)
-        .onAppear {
-            tagsText = context.draft.tags.joined(separator: ", ")
-        }
-        .onChange(of: context.lastRequestID) { _, _ in
-            tagsText = context.draft.tags.joined(separator: ", ")
+            // Live target relative path
+            Text(verbatim: "→ \(controller.plannedRelativePath(for: context.draft))")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(theme.text2)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.top, 2)
         }
     }
 
-    private var actionRow: some View {
-        HStack(spacing: 8) {
-            Button(action: { controller.send(.backToInput) }) {
-                Text(settings.t(.backToInput))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
+    // MARK: - Chips & Primary Save Button
 
-            Spacer()
+    private var metaAndActionRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            KnotFlowChipsLayout(spacing: 6, lineSpacing: 6) {
+                categoryChip
 
-            Button(action: { controller.send(.regenerate) }) {
-                HStack(spacing: 4) {
-                    Text(settings.t(.regenerate))
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text(verbatim: "⌘R")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
+                ForEach(context.draft.tags, id: \.self) { tag in
+                    tagChip(tag)
                 }
-                .foregroundColor(.primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
+
+                if isAddingTag {
+                    addTagField
+                }
+
+                if let suggested = context.draft.suggestedNewCategory, !suggested.isEmpty {
+                    suggestedCategoryChip(suggested)
+                }
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: { controller.send(.confirmSave) }) {
                 HStack(spacing: 4) {
-                    Text(settings.t(.saveNote))
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(verbatim: "⌘↩")
-                        .font(.system(size: 10, design: .monospaced))
+                    Text(settings.t(.actionRecordNote))
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(verbatim: "↩")
+                        .font(.system(size: 11, design: .monospaced))
                         .opacity(0.85)
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
+                .foregroundColor(theme.primaryButtonFg)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(KnotPanelColors.green)
+                    RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                        .fill(theme.primaryButtonBg)
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
         }
-        .padding(.top, 2)
     }
+
+    private var categoryChip: some View {
+        let displayCategory = settings.taxonomy.resolveCategory(context.draft.category)
+        return Button(action: { categoryMenuTriggerCount &+= 1 }) {
+            HStack(spacing: 4) {
+                Text(displayCategory)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.text)
+                Text(verbatim: "▾")
+                    .font(.system(size: 10))
+                    .foregroundColor(theme.text2)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .knotChipStyle(useSystemPopUpStyle: theme.usesCardShell)
+        }
+        .buttonStyle(.plain)
+        .background(
+            KnotCategoryMenuAnchor(
+                categories: availableCategoryNames,
+                selected: displayCategory,
+                triggerCount: categoryMenuTriggerCount,
+                onSelect: { picked in
+                    var updated = context.draft
+                    updated.category = picked
+                    controller.send(.updateDraft(updated))
+                }
+            )
+        )
+    }
+
+    private func tagChip(_ tag: String) -> some View {
+        HStack(spacing: 4) {
+            Text(verbatim: "#\(tag)")
+                .font(.system(size: 12))
+                .foregroundColor(theme.text)
+                .lineLimit(1)
+
+            Button(action: { removeTag(tag) }) {
+                Text(verbatim: "×")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.text2)
+            }
+            .buttonStyle(.plain)
+            .help(settings.t(.removeTagHelp))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .knotChipStyle()
+    }
+
+    private var addTagField: some View {
+        TextField(settings.t(.addTagPlaceholder), text: $newTagText)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundColor(theme.text)
+            .tint(theme.accent)
+            .frame(width: 86)
+            .focused($focusedField, equals: .newTag)
+            .onSubmit {
+                commitNewTag()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: theme.chipIsCapsule ? 999 : theme.innerRadius, style: .continuous)
+                    .fill(theme.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: theme.chipIsCapsule ? 999 : theme.innerRadius, style: .continuous)
+                    .strokeBorder(theme.accent, lineWidth: 1)
+            )
+    }
+
+    private func suggestedCategoryChip(_ suggested: String) -> some View {
+        Button(action: { controller.send(.acceptSuggestedCategory) }) {
+            Text(settings.tf(.suggestedCategoryChip, suggested))
+                .font(.system(size: 12))
+                .foregroundColor(theme.text2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .knotChipStyle(dashedBorder: true)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Helpers & Bindings
 
     private var availableCategoryNames: [String] {
         var names = settings.taxonomy.categoryNames
-        if !context.draft.category.isEmpty && !names.contains(context.draft.category) {
-            names.insert(context.draft.category, at: 0)
+        let resolved = settings.taxonomy.resolveCategory(context.draft.category)
+        if !resolved.isEmpty && !names.contains(resolved) {
+            names.insert(resolved, at: 0)
         }
         return names
     }
 
-    private var fieldBackground: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(Color(nsColor: .textBackgroundColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-            )
+    private func removeTag(_ tag: String) {
+        var updated = context.draft
+        updated.tags.removeAll { $0 == tag }
+        controller.send(.updateDraft(updated))
     }
 
-    private func fieldRow<Content: View>(
-        label: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(.secondary)
-                .frame(width: 48, alignment: .trailing)
-            content()
+    private func commitNewTag() {
+        var cleaned = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("#") {
+            cleaned.removeFirst()
         }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty {
+            var updated = context.draft
+            let exists = updated.tags.contains { $0.lowercased() == cleaned.lowercased() }
+            if !exists {
+                updated.tags.append(cleaned)
+                controller.send(.updateDraft(updated))
+            }
+        }
+        newTagText = ""
+        isAddingTag = false
+        focusedField = nil
     }
 
     private var titleBinding: Binding<String> {
@@ -265,17 +352,6 @@ struct KnotPreviewView: View {
             set: { newValue in
                 var updated = context.draft
                 updated.title = newValue
-                controller.send(.updateDraft(updated))
-            }
-        )
-    }
-
-    private var categoryBinding: Binding<String> {
-        Binding(
-            get: { context.draft.category },
-            set: { newValue in
-                var updated = context.draft
-                updated.category = newValue
                 controller.send(.updateDraft(updated))
             }
         )
@@ -302,21 +378,62 @@ struct KnotPreviewView: View {
             }
         )
     }
+}
 
-    private func parseTags(_ raw: String) -> [String] {
-        let normalized = raw
-            .replacingOccurrences(of: "，", with: ",")
-            .replacingOccurrences(of: "、", with: ",")
-        return normalized
-            .components(separatedBy: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .map { item -> String in
-                var stripped = item
-                while stripped.hasPrefix("#") {
-                    stripped.removeFirst()
-                }
-                return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+/// Invisible NSView anchor that pops up an AppKit NSMenu directly beneath the category chip
+/// on click or ⌘L shortcut.
+private struct KnotCategoryMenuAnchor: NSViewRepresentable {
+    let categories: [String]
+    let selected: String
+    let triggerCount: Int
+    let onSelect: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelect: onSelect)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.lastTriggerCount = triggerCount
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onSelect = onSelect
+        guard triggerCount != context.coordinator.lastTriggerCount else { return }
+        context.coordinator.lastTriggerCount = triggerCount
+
+        let menu = NSMenu()
+        for name in categories {
+            let item = NSMenuItem(
+                title: name,
+                action: #selector(Coordinator.pickCategory(_:)),
+                keyEquivalent: ""
+            )
+            item.target = context.coordinator
+            item.representedObject = name
+            item.state = (name == selected) ? .on : .off
+            menu.addItem(item)
+        }
+
+        let origin = NSPoint(x: 0, y: nsView.bounds.height + 4)
+        DispatchQueue.main.async {
+            menu.popUp(positioning: nil, at: origin, in: nsView)
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onSelect: (String) -> Void
+        var lastTriggerCount: Int = 0
+
+        init(onSelect: @escaping (String) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func pickCategory(_ sender: NSMenuItem) {
+            if let name = sender.representedObject as? String {
+                onSelect(name)
             }
-            .filter { !$0.isEmpty }
+        }
     }
 }

@@ -1,0 +1,1114 @@
+import AppKit
+import Foundation
+import KnotCore
+import SwiftUI
+
+/// Main view for Knot's "Find" mode (680pt wide): search input row, category filter row,
+/// and either a two-column list/preview split or a compact empty/action state.
+struct KnotFindView: View {
+    static let listWidth: CGFloat = 260
+    static let bodyHeight: CGFloat = 400
+    static let searchRowHeight: CGFloat = 52
+    static let categoryRowHeight: CGFloat = 36
+
+    @ObservedObject var findController: KnotFindController
+    @ObservedObject var settings: KnotSettingsStore
+
+    var onOpenLibrarySettings: (() -> Void)? = nil
+
+    @Environment(\.knotTheme) private var theme
+    @State private var isComposingSearchIME: Bool = false
+    @State private var showSlowLoadingHint: Bool = false
+
+    private static let shortDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "MM-dd"
+        return formatter
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            searchRow
+            categoryRow
+
+            if theme.usesCardShell {
+                bodyContent
+                    .background(
+                        RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                            .fill(theme.surface)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                            .strokeBorder(theme.line, lineWidth: 0.5)
+                    )
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 2)
+            } else {
+                Rectangle()
+                    .fill(theme.line)
+                    .frame(height: 1)
+
+                bodyContent
+            }
+        }
+    }
+
+    // MARK: - Search Row (52pt)
+
+    private var searchRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .regular))
+                .foregroundColor(theme.text2)
+
+            ZStack(alignment: .leading) {
+                if findController.query.isEmpty && !isComposingSearchIME {
+                    Text(settings.t(.findSearchPlaceholder))
+                        .font(.system(size: 17))
+                        .foregroundColor(theme.text2)
+                        .lineLimit(1)
+                        .padding(.leading, 2)
+                        .allowsHitTesting(false)
+                }
+
+                KnotSearchTextField(
+                    text: $findController.query,
+                    fontSize: 17,
+                    textColor: theme.textNS,
+                    insertionPointColor: theme.accentNS,
+                    focusSignal: findController.searchFocusSignal,
+                    selectAllOnFocus: findController.shouldSelectAllOnFocus,
+                    onMarkedTextChange: { isComposingSearchIME = $0 }
+                )
+            }
+            .frame(maxWidth: .infinity)
+
+            if let countLabel = resultCountLabel {
+                Text(countLabel)
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.text2)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: Self.searchRowHeight)
+    }
+
+    private var resultCountLabel: String? {
+        guard findController.isRootDirectoryConfigured else { return nil }
+        // While the snapshot is still loading, an empty list does not mean "0 results".
+        if findController.isLoading && findController.results.isEmpty { return nil }
+        if findController.hasQuery {
+            return settings.tf(.findResultCount, findController.results.count)
+        }
+        guard !findController.results.isEmpty else { return nil }
+        return settings.tf(.findRecentCount, findController.results.count)
+    }
+
+    // MARK: - Category Row (36pt)
+
+    private var categoryRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 16) {
+                categoryButton(title: settings.t(.findCategoryAll), category: nil)
+
+                ForEach(settings.taxonomy.categoryNames, id: \.self) { categoryName in
+                    categoryButton(title: categoryName, category: categoryName)
+                }
+            }
+            .padding(.horizontal, 20)
+        }
+        .frame(height: Self.categoryRowHeight)
+    }
+
+    private func categoryButton(title: String, category: String?) -> some View {
+        let isSelected = (findController.selectedCategory == category)
+        return Button(action: {
+            findController.selectCategory(category)
+        }) {
+            Text(title)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                .foregroundColor(isSelected ? theme.text : theme.text2)
+                .lineLimit(1)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Body Content
+
+    @ViewBuilder
+    private var bodyContent: some View {
+        if !findController.isRootDirectoryConfigured {
+            unconfiguredRootBody
+        } else if !findController.results.isEmpty {
+            splitResultsBody
+        } else if findController.isLoading {
+            loadingBody
+        } else if findController.hasQuery {
+            noResultsActionBarBody
+        } else if findController.snapshot.isEmpty {
+            compactMessageBody(settings.t(.findEmptyVaultMessage))
+        } else {
+            compactMessageBody(settings.t(.findEmptyCategoryMessage))
+        }
+    }
+
+    private var splitResultsBody: some View {
+        HStack(spacing: 0) {
+            resultsListColumn
+                .frame(width: Self.listWidth)
+                .frame(maxHeight: .infinity)
+                .background(theme.usesCardShell ? Color.clear : theme.panel)
+
+            Rectangle()
+                .fill(theme.line)
+                .frame(width: 1)
+
+            previewColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.surface)
+        }
+        .frame(height: Self.bodyHeight)
+    }
+
+    // MARK: - Left Column: Results List (260pt)
+
+    private var resultsListColumn: some View {
+        let terms = findController.queryTerms
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(Array(findController.results.enumerated()), id: \.element.relativePath) { index, result in
+                        resultRow(
+                            result: result,
+                            index: index,
+                            isSelected: index == findController.selectedIndex,
+                            terms: terms
+                        )
+                        .id(result.relativePath)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+            .onChange(of: findController.selectedIndex) { _, newIndex in
+                guard findController.results.indices.contains(newIndex) else { return }
+                let targetID = findController.results[newIndex].relativePath
+                withAnimation(.easeOut(duration: 0.12)) {
+                    proxy.scrollTo(targetID)
+                }
+            }
+        }
+    }
+
+    private func resultRow(
+        result: MemorySearchResult,
+        index: Int,
+        isSelected: Bool,
+        terms: [String]
+    ) -> some View {
+        let isClearSelected = isSelected && theme.usesCardShell
+        let titleBaseColor: Color = isClearSelected ? .white : theme.text
+        let titleHighlightColor: Color = isClearSelected ? .white : theme.accent
+        let titleHighlightWeight: Font.Weight = isClearSelected ? .bold : .semibold
+
+        let snippetBaseColor: Color = isClearSelected ? Color.white.opacity(0.88) : theme.text2
+        let snippetHighlightColor: Color = isClearSelected ? .white : theme.accent
+        let snippetHighlightWeight: Font.Weight = isClearSelected ? .bold : .regular
+
+        let dateColor: Color = isClearSelected ? Color.white.opacity(0.85) : theme.text2
+        let dateText = Self.shortDateFormatter.string(from: result.created)
+
+        let rowFill: Color = {
+            guard isSelected else { return .clear }
+            return theme.usesCardShell ? theme.accent : theme.chipBg
+        }()
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(
+                    highlightedAttributedString(
+                        result.title,
+                        terms: terms,
+                        baseColor: titleBaseColor,
+                        highlightColor: titleHighlightColor,
+                        fontSize: 13.5,
+                        baseWeight: .semibold,
+                        highlightWeight: titleHighlightWeight
+                    )
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Text(verbatim: dateText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(dateColor)
+                    .fixedSize()
+            }
+
+            let listSnippet = Self.listSnippet(for: result, terms: terms)
+            if !listSnippet.isEmpty {
+                Text(
+                    highlightedAttributedString(
+                        listSnippet,
+                        terms: terms,
+                        baseColor: snippetBaseColor,
+                        highlightColor: snippetHighlightColor,
+                        fontSize: 12,
+                        baseWeight: .regular,
+                        highlightWeight: snippetHighlightWeight
+                    )
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                .fill(rowFill)
+        )
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            findController.select(index: index)
+            if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
+                findController.openSelected()
+            }
+        }
+    }
+
+    // MARK: - Right Column: Preview Pane
+
+    @ViewBuilder
+    private var previewColumn: some View {
+        if let entry = findController.selectedEntry {
+            let note = entry.note
+            let dateStr = Self.shortDateFormatter.string(from: note.created)
+            let metaLine = buildMetadataLine(note: note, formattedDate: dateStr)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(note.title)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !metaLine.isEmpty {
+                        Text(metaLine)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(theme.text2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 6)
+                    }
+
+                    KnotMarkdownPreviewView(
+                        markdown: note.body,
+                        rootDirectoryURL: settings.rootDirectoryURL
+                    )
+                    .padding(.top, 16)
+                }
+                .padding(.vertical, 20)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(entry.relativePath)
+        } else {
+            Color.clear
+        }
+    }
+
+    private func buildMetadataLine(note: MemoryNote, formattedDate: String) -> String {
+        var parts: [String] = []
+        let trimmedCategory = note.category.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCategory.isEmpty {
+            parts.append(trimmedCategory)
+        }
+        if !note.tags.isEmpty {
+            parts.append(note.tags.map { "#\($0)" }.joined(separator: " "))
+        }
+        parts.append(settings.tf(.findMetaCreatedAt, formattedDate))
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Compact Empty / Unconfigured / No-Result States
+
+    private var noResultsActionBarBody: some View {
+        Button(action: { findController.createNoteFromQuery() }) {
+            HStack(spacing: 12) {
+                Text(settings.tf(.findCreateNoteAction, findController.trimmedQuery))
+                    .font(.system(size: 13.5))
+                    .foregroundColor(theme.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                if theme.usesKeycapChrome {
+                    Text(verbatim: "↩")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(theme.text2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: theme.keycapRadius, style: .continuous)
+                                .fill(theme.keycapBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: theme.keycapRadius, style: .continuous)
+                                .strokeBorder(theme.keycapBorder, lineWidth: 1)
+                        )
+                } else {
+                    Text(verbatim: "↩")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(theme.text2)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(
+                RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                    .fill(theme.chipBg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                    .strokeBorder(theme.chipBorder ?? .clear, lineWidth: theme.chipBorder == nil ? 0 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func compactMessageBody(_ message: String) -> some View {
+        HStack {
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundColor(theme.text2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 56)
+    }
+
+    private var unconfiguredRootBody: some View {
+        HStack(spacing: 10) {
+            Text(settings.t(.findNoRootDirectoryMessage))
+                .font(.system(size: 13))
+                .foregroundColor(theme.text2)
+
+            Button(action: { onOpenLibrarySettings?() }) {
+                Text(settings.t(.actionOpenSettings))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.accent)
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 56)
+    }
+
+    private var loadingBody: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            // A first read of a protected folder (e.g. ~/Documents) blocks until the user answers
+            // the macOS privacy prompt, so explain a long wait instead of spinning silently.
+            if showSlowLoadingHint {
+                Text(settings.t(.findSlowLoadingHint))
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.text2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 56)
+        .task {
+            showSlowLoadingHint = false
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if !Task.isCancelled { showSlowLoadingHint = true }
+        }
+    }
+
+    // MARK: - Highlighting Helper
+
+    /// One-line list subtitle: the summary when it already contains a hit (or there is no query);
+    /// otherwise the search snippet without Markdown markers, starting a few characters before the
+    /// first hit so the highlighted word stays visible in the narrow list column.
+    static func listSnippet(for result: MemorySearchResult, terms: [String]) -> String {
+        let summary = plainListText(result.summary)
+        if terms.isEmpty {
+            return summary.isEmpty ? plainListText(result.snippet) : summary
+        }
+        let text: String
+        if !summary.isEmpty, firstHitOffset(in: summary, terms: terms) != nil {
+            text = summary
+        } else {
+            text = plainListText(result.snippet)
+        }
+        // The list column shows roughly 16 CJK characters; only shift when the hit would be cut off.
+        let longestTerm = terms.map(\.count).max() ?? 0
+        guard let hit = firstHitOffset(in: text, terms: terms), hit + longestTerm > 16 else { return text }
+        let start = text.index(text.startIndex, offsetBy: max(0, hit - 6))
+        var tail = String(text[start...])
+        while tail.hasPrefix("…") || tail.hasPrefix(".") { tail.removeFirst() }
+        return "…" + tail
+    }
+
+    private static func plainListText(_ raw: String) -> String {
+        var lines: [String] = []
+        for line in raw.components(separatedBy: .newlines) {
+            var t = line.trimmingCharacters(in: .whitespaces)
+            for prefix in ["#### ", "### ", "## ", "# ", "- [ ] ", "- [x] ", "- ", "* ", "+ ", "> "] where t.hasPrefix(prefix) {
+                t.removeFirst(prefix.count)
+                break
+            }
+            if !t.isEmpty { lines.append(t) }
+        }
+        var text = lines.joined(separator: " ")
+        for marker in ["**", "__", "`", "~~"] {
+            text = text.replacingOccurrences(of: marker, with: "")
+        }
+        text = text.replacingOccurrences(of: #"!\[[^\]]*\]\([^)]*\)"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func firstHitOffset(in text: String, terms: [String]) -> Int? {
+        var best: Int?
+        for term in terms where !term.isEmpty {
+            if let range = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) {
+                let offset = text.distance(from: text.startIndex, to: range.lowerBound)
+                best = min(best ?? offset, offset)
+            }
+        }
+        return best
+    }
+
+    private func highlightedAttributedString(
+        _ text: String,
+        terms: [String],
+        baseColor: Color,
+        highlightColor: Color,
+        fontSize: CGFloat,
+        baseWeight: Font.Weight,
+        highlightWeight: Font.Weight
+    ) -> AttributedString {
+        var attributed = AttributedString(text)
+        attributed.foregroundColor = baseColor
+        attributed.font = .system(size: fontSize, weight: baseWeight)
+
+        guard !terms.isEmpty, !text.isEmpty else { return attributed }
+
+        var rawRanges: [Range<String.Index>] = []
+        for term in terms where !term.isEmpty {
+            var searchStart = text.startIndex
+            while searchStart < text.endIndex,
+                  let found = text.range(of: term, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+                rawRanges.append(found)
+                searchStart = found.upperBound
+            }
+        }
+        guard !rawRanges.isEmpty else { return attributed }
+
+        rawRanges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<String.Index>] = []
+        for range in rawRanges {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                let extended = last.lowerBound..<max(last.upperBound, range.upperBound)
+                merged[merged.count - 1] = extended
+            } else {
+                merged.append(range)
+            }
+        }
+
+        for range in merged {
+            guard let lower = AttributedString.Index(range.lowerBound, within: attributed),
+                  let upper = AttributedString.Index(range.upperBound, within: attributed) else {
+                continue
+            }
+            attributed[lower..<upper].foregroundColor = highlightColor
+            if highlightWeight != baseWeight {
+                attributed[lower..<upper].font = .system(size: fontSize, weight: highlightWeight)
+            }
+        }
+        return attributed
+    }
+}
+
+// MARK: - Borderless Search Field with Accent Cursor & Select-All Focus
+
+private final class KnotAccentCursorTextField: NSTextField {
+    var insertionPointColor: NSColor = .controlAccentColor {
+        didSet {
+            if let editor = currentEditor() as? NSTextView {
+                editor.insertionPointColor = insertionPointColor
+            }
+        }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted, let editor = currentEditor() as? NSTextView {
+            editor.insertionPointColor = insertionPointColor
+        }
+        return accepted
+    }
+}
+
+private struct KnotSearchTextField: NSViewRepresentable {
+    @Binding var text: String
+    var fontSize: CGFloat = 17
+    var textColor: NSColor
+    var insertionPointColor: NSColor
+    var focusSignal: Int
+    var selectAllOnFocus: Bool
+    var onMarkedTextChange: ((Bool) -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> KnotAccentCursorTextField {
+        let field = KnotAccentCursorTextField()
+        field.delegate = context.coordinator
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        field.textColor = textColor
+        field.insertionPointColor = insertionPointColor
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.stringValue = text
+        context.coordinator.lastFocusSignal = -1
+        return field
+    }
+
+    func updateNSView(_ nsView: KnotAccentCursorTextField, context: Context) {
+        context.coordinator.parent = self
+
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        if nsView.font != font {
+            nsView.font = font
+        }
+        nsView.textColor = textColor
+        nsView.insertionPointColor = insertionPointColor
+
+        let editor = nsView.currentEditor() as? NSTextView
+        let isComposingIME = editor?.hasMarkedText() ?? false
+        if !isComposingIME && nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+
+        if focusSignal != 0 && focusSignal != context.coordinator.lastFocusSignal {
+            context.coordinator.lastFocusSignal = focusSignal
+            let shouldSelectAll = selectAllOnFocus
+            DispatchQueue.main.async {
+                guard let window = nsView.window else { return }
+                window.makeFirstResponder(nsView)
+                if let activeEditor = nsView.currentEditor() as? NSTextView {
+                    activeEditor.insertionPointColor = nsView.insertionPointColor
+                    if shouldSelectAll {
+                        activeEditor.selectAll(nil)
+                    } else {
+                        let end = (activeEditor.string as NSString).length
+                        activeEditor.setSelectedRange(NSRange(location: end, length: 0))
+                    }
+                }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: KnotAccentCursorTextField, context: Context) -> CGSize? {
+        let width = max(proposal.width ?? 200, 60)
+        let intrinsic = nsView.intrinsicContentSize.height
+        let height = intrinsic > 0 ? ceil(intrinsic) : 24
+        return CGSize(width: width, height: height)
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: KnotSearchTextField
+        var lastFocusSignal: Int = 0
+
+        init(_ parent: KnotSearchTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            if let field = obj.object as? KnotAccentCursorTextField,
+               let editor = field.currentEditor() as? NSTextView {
+                editor.insertionPointColor = field.insertionPointColor
+            }
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            let hasMarked = (field.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            parent.onMarkedTextChange?(hasMarked)
+            if hasMarked {
+                return
+            }
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            parent.onMarkedTextChange?(false)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            // Prevent Escape from reverting the search field while EscapeKeyMonitor handles dismissal.
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                return true
+            }
+            return false
+        }
+    }
+}
+
+// MARK: - Markdown Preview Renderer
+
+/// Renders a Knot note's Markdown body into styled SwiftUI blocks:
+/// - 14pt body with 1.6 line height and inline formatting (bold, italic, code, links)
+/// - `#` headings as bold subheadings (`原始记录` / `Original Record` rendered as 12.5pt secondary)
+/// - Ordered/unordered lists and continuation lines preserving indentation
+/// - Strips `![](assets/...)` / `![](../assets/...)` links from prose and displays 64×64 thumbnails below body
+private struct KnotMarkdownPreviewView: View {
+    let markdown: String
+    let rootDirectoryURL: URL?
+
+    @Environment(\.knotTheme) private var theme
+    @State private var isComposingSearchIME: Bool = false
+
+    private enum Block: Identifiable {
+        case heading(id: Int, text: String)
+        case rawRecordHeading(id: Int, text: String)
+        case paragraph(id: Int, text: String)
+        case listItem(id: Int, marker: String, text: String, indentLevel: Int)
+        case indentedLine(id: Int, text: String, indentLevel: Int)
+        case blockquote(id: Int, text: String)
+        case codeBlock(id: Int, code: String)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _),
+                 .rawRecordHeading(let id, _),
+                 .paragraph(let id, _),
+                 .listItem(let id, _, _, _),
+                 .indentedLine(let id, _, _),
+                 .blockquote(let id, _),
+                 .codeBlock(let id, _):
+                return id
+            }
+        }
+    }
+
+    private struct ParsedDocument {
+        let mainBlocks: [Block]
+        let imageRelativePaths: [String]
+        let rawRecordBlocks: [Block]
+    }
+
+    var body: some View {
+        let doc = Self.parse(markdown)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(doc.mainBlocks) { block in
+                blockView(block)
+            }
+
+            if !doc.imageRelativePaths.isEmpty {
+                imageThumbnailsRow(paths: doc.imageRelativePaths)
+                    .padding(.top, doc.mainBlocks.isEmpty ? 0 : 6)
+            }
+
+            if !doc.rawRecordBlocks.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(doc.rawRecordBlocks) { block in
+                        blockView(block)
+                    }
+                }
+                .padding(.top, (doc.mainBlocks.isEmpty && doc.imageRelativePaths.isEmpty) ? 0 : 10)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: Block) -> some View {
+        switch block {
+        case .heading(_, let text):
+            Text(inlineMarkdown(text))
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundColor(theme.text)
+                .lineSpacing(5.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
+
+        case .rawRecordHeading(_, let text):
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundColor(theme.text2)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .paragraph(_, let text):
+            Text(inlineMarkdown(text))
+                .font(.system(size: 14))
+                .foregroundColor(theme.text)
+                .lineSpacing(5.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .listItem(_, let marker, let text, let indentLevel):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: marker)
+                    .font(.system(size: 14))
+                    .foregroundColor(theme.text2)
+                Text(inlineMarkdown(text))
+                    .font(.system(size: 14))
+                    .foregroundColor(theme.text)
+                    .lineSpacing(5.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indentLevel) * 14 + 2)
+
+        case .indentedLine(_, let text, let indentLevel):
+            Text(inlineMarkdown(text))
+                .font(.system(size: 14))
+                .foregroundColor(theme.text)
+                .lineSpacing(5.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, CGFloat(max(indentLevel, 1)) * 14 + 2)
+
+        case .blockquote(_, let text):
+            HStack(alignment: .top, spacing: 8) {
+                Rectangle()
+                    .fill(theme.line)
+                    .frame(width: 2)
+                Text(inlineMarkdown(text))
+                    .font(.system(size: 14))
+                    .foregroundColor(theme.text2)
+                    .lineSpacing(5.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .codeBlock(_, let code):
+            Text(verbatim: code)
+                .font(.system(size: 12.5, design: .monospaced))
+                .foregroundColor(theme.text)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                        .fill(theme.chipBg)
+                )
+        }
+    }
+
+    private func imageThumbnailsRow(paths: [String]) -> some View {
+        KnotFlowChipsLayout(spacing: 8, lineSpacing: 8) {
+            ForEach(paths, id: \.self) { relPath in
+                thumbnailItem(relativePath: relPath)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func thumbnailItem(relativePath: String) -> some View {
+        let fileURL = rootDirectoryURL?.appendingPathComponent(relativePath, isDirectory: false)
+        let loadedImage = fileURL.flatMap { KnotAttachmentImageCache.image(at: $0) }
+
+        Button(action: {
+            if let fileURL {
+                NSWorkspace.shared.open(fileURL)
+            }
+        }) {
+            Group {
+                if let loadedImage {
+                    Image(nsImage: loadedImage)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        theme.chipBg
+                        Image(systemName: "photo")
+                            .font(.system(size: 18))
+                            .foregroundColor(theme.text2)
+                    }
+                }
+            }
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                    .strokeBorder(theme.line, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func inlineMarkdown(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let parsed = try? AttributedString(markdown: text, options: options) {
+            return parsed
+        }
+        return AttributedString(text)
+    }
+
+    // MARK: - Markdown Block Parser
+
+    private static let assetImageRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"!\[[^\]]*\]\(\s*(?:\.\./|\./)?(assets/[^)]+?)\s*\)"#,
+        options: []
+    )
+
+    private static let orderedListRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(\s*)(\d+\.)\s+(.*)$"#,
+        options: []
+    )
+
+    private static let rawRecordHeadings: Set<String> = [
+        L10n.noteRawRecordHeading.text(.zhHans),
+        L10n.noteRawRecordHeading.text(.en),
+    ]
+
+    private static func parse(_ rawMarkdown: String) -> ParsedDocument {
+        let normalized = rawMarkdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+
+        var mainBlocks: [Block] = []
+        var rawRecordBlocks: [Block] = []
+        var imagePaths: [String] = []
+        var seenImages: Set<String> = []
+        var inRawRecord = false
+        var inCodeFence = false
+        var codeLines: [String] = []
+        var paragraphBuffer: [String] = []
+        var nextID = 0
+
+        func appendBlock(_ block: Block) {
+            if inRawRecord {
+                rawRecordBlocks.append(block)
+            } else {
+                mainBlocks.append(block)
+            }
+        }
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            paragraphBuffer.removeAll()
+            appendBlock(.paragraph(id: nextID, text: joined))
+            nextID += 1
+        }
+
+        for rawLine in lines {
+            let trimmedFence = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmedFence.hasPrefix("```") {
+                flushParagraph()
+                if inCodeFence {
+                    appendBlock(.codeBlock(id: nextID, code: codeLines.joined(separator: "\n")))
+                    nextID += 1
+                    codeLines.removeAll()
+                    inCodeFence = false
+                } else {
+                    inCodeFence = true
+                }
+                continue
+            }
+
+            if inCodeFence {
+                codeLines.append(rawLine)
+                continue
+            }
+
+            // Extract `![](assets/...)` or `![](../assets/...)` image links
+            let (lineWithoutImages, extractedPaths) = extractAssetImages(from: rawLine)
+            for path in extractedPaths where !seenImages.contains(path) {
+                seenImages.insert(path)
+                imagePaths.append(path)
+            }
+
+            let trimmed = lineWithoutImages.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            // Headings (`#`..`######` followed by space)
+            if let headingTitle = parseHeading(trimmed) {
+                flushParagraph()
+                if rawRecordHeadings.contains(headingTitle) {
+                    inRawRecord = true
+                    appendBlock(.rawRecordHeading(id: nextID, text: headingTitle))
+                } else {
+                    appendBlock(.heading(id: nextID, text: headingTitle))
+                }
+                nextID += 1
+                continue
+            }
+
+            // Blockquotes (`> ...`)
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                var content = String(trimmed.dropFirst())
+                if content.hasPrefix(" ") {
+                    content.removeFirst()
+                }
+                appendBlock(.blockquote(id: nextID, text: content))
+                nextID += 1
+                continue
+            }
+
+            // Unordered lists (`- `, `* `, `+ `)
+            if let (indentLevel, itemText) = parseUnorderedList(lineWithoutImages) {
+                flushParagraph()
+                appendBlock(.listItem(id: nextID, marker: "•", text: itemText, indentLevel: indentLevel))
+                nextID += 1
+                continue
+            }
+
+            // Ordered lists (`1. `, `2. `, ...)
+            if let (indentLevel, marker, itemText) = parseOrderedList(lineWithoutImages) {
+                flushParagraph()
+                appendBlock(.listItem(id: nextID, marker: marker, text: itemText, indentLevel: indentLevel))
+                nextID += 1
+                continue
+            }
+
+            // Indented continuation lines (e.g. `  答：...` beneath `- 问：...`)
+            let leadingSpaces = countLeadingSpaces(lineWithoutImages)
+            if leadingSpaces >= 2 {
+                flushParagraph()
+                appendBlock(.indentedLine(id: nextID, text: trimmed, indentLevel: leadingSpaces / 2))
+                nextID += 1
+                continue
+            }
+
+            paragraphBuffer.append(lineWithoutImages)
+        }
+
+        flushParagraph()
+        if inCodeFence && !codeLines.isEmpty {
+            appendBlock(.codeBlock(id: nextID, code: codeLines.joined(separator: "\n")))
+        }
+
+        return ParsedDocument(
+            mainBlocks: mainBlocks,
+            imageRelativePaths: imagePaths,
+            rawRecordBlocks: rawRecordBlocks
+        )
+    }
+
+    private static func extractAssetImages(from line: String) -> (String, [String]) {
+        guard let regex = assetImageRegex else { return (line, []) }
+        let nsLine = line as NSString
+        let fullRange = NSRange(location: 0, length: nsLine.length)
+        let matches = regex.matches(in: line, options: [], range: fullRange)
+        guard !matches.isEmpty else { return (line, []) }
+
+        var paths: [String] = []
+        var cleaned = line
+        for match in matches.reversed() {
+            if match.numberOfRanges >= 2 {
+                let pathRange = match.range(at: 1)
+                if pathRange.location != NSNotFound {
+                    let raw = nsLine.substring(with: pathRange)
+                    let decoded = (raw.removingPercentEncoding ?? raw)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if decoded.hasPrefix("assets/"), !decoded.contains("..") {
+                        paths.insert(decoded, at: 0)
+                    }
+                }
+            }
+            if let swiftRange = Range(match.range, in: cleaned) {
+                cleaned.removeSubrange(swiftRange)
+            }
+        }
+        return (cleaned, paths)
+    }
+
+    private static func parseHeading(_ trimmedLine: String) -> String? {
+        var hashes = 0
+        var idx = trimmedLine.startIndex
+        while idx < trimmedLine.endIndex && trimmedLine[idx] == "#" && hashes < 6 {
+            hashes += 1
+            idx = trimmedLine.index(after: idx)
+        }
+        guard hashes > 0, idx < trimmedLine.endIndex, trimmedLine[idx] == " " else {
+            return nil
+        }
+        let title = trimmedLine[idx...].trimmingCharacters(in: .whitespaces)
+        return title.isEmpty ? nil : title
+    }
+
+    private static func countLeadingSpaces(_ line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " {
+                count += 1
+            } else if ch == "\t" {
+                count += 2
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    private static func parseUnorderedList(_ line: String) -> (Int, String)? {
+        let leading = countLeadingSpaces(line)
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        for prefix in ["- ", "* ", "+ "] {
+            if trimmed.hasPrefix(prefix) {
+                let body = String(trimmed.dropFirst(prefix.count))
+                return (leading / 2, body)
+            }
+        }
+        return nil
+    }
+
+    private static func parseOrderedList(_ line: String) -> (Int, String, String)? {
+        guard let regex = orderedListRegex else { return nil }
+        let nsLine = line as NSString
+        let range = NSRange(location: 0, length: nsLine.length)
+        guard let match = regex.firstMatch(in: line, options: [], range: range),
+              match.numberOfRanges == 4 else {
+            return nil
+        }
+        let leadingStr = nsLine.substring(with: match.range(at: 1))
+        let marker = nsLine.substring(with: match.range(at: 2))
+        let body = nsLine.substring(with: match.range(at: 3))
+        let indent = countLeadingSpaces(leadingStr) / 2
+        return (indent, marker, body)
+    }
+}

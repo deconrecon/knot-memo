@@ -15,7 +15,8 @@ final class HotkeyManager {
     // KNOT-HOOK: read primary shortcut preset and Agent mode toggle from settings
     func register(
         primaryPreset: HotkeyPreset = .controlOptionK,
-        enableAgentMode: Bool = false
+        enableAgentMode: Bool = false,
+        enableDictation: Bool = false
     ) {
         unregister()
 
@@ -33,9 +34,12 @@ final class HotkeyManager {
             self?.onTogglePanel?()
         }
 
-        dictateHotKey = HotKey(key: .space, modifiers: [.control, .shift])
-        dictateHotKey?.keyDownHandler = { [weak self] in
-            self?.onToggleDictation?()
+        // KNOT-HOOK: dictation shortcut only while voice input is enabled in settings
+        if enableDictation {
+            dictateHotKey = HotKey(key: .space, modifiers: [.control, .shift])
+            dictateHotKey?.keyDownHandler = { [weak self] in
+                self?.onToggleDictation?()
+            }
         }
 
         if enableAgentMode {

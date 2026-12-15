@@ -13,6 +13,23 @@ public struct SavedMemoryResult: Equatable, Sendable {
     }
 }
 
+/// Result of an atomic save-and-reindex operation.
+/// When the Markdown file was saved successfully but rebuilding `INDEX.md`/`AGENTS.md` failed,
+/// `saved` is populated and `indexError` carries the index failure instead of failing the save.
+public struct SaveAndReindexResult: Sendable {
+    public let saved: SavedMemoryResult
+    public let indexError: Error?
+
+    public var didRebuildIndex: Bool {
+        indexError == nil
+    }
+
+    public init(saved: SavedMemoryResult, indexError: Error? = nil) {
+        self.saved = saved
+        self.indexError = indexError
+    }
+}
+
 public struct StoredMemoryEntry: Equatable, Sendable {
     public let relativePath: String
     public let categoryFolder: String
@@ -157,6 +174,47 @@ public final class MemoryStore: @unchecked Sendable {
         return AttachmentRef(relativePath: relPath, originalFilename: originalName)
     }
 
+    /// Writes raw attachment data (e.g. a pasted image) into `<root>/assets/YYYY-MM/`
+    /// named `pasted-YYYYMMDD-HHmmss.<ext>`, appending `-2`, `-3`, ... on collision.
+    public func importAttachment(
+        data: Data,
+        fileExtension: String,
+        date: Date? = nil
+    ) throws -> AttachmentRef {
+        let timestamp = date ?? now()
+        let monthFormatter = DateFormatter()
+        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
+        monthFormatter.timeZone = timeZone
+        monthFormatter.dateFormat = "yyyy-MM"
+        let monthFolder = monthFormatter.string(from: timestamp)
+
+        let stampFormatter = DateFormatter()
+        stampFormatter.locale = Locale(identifier: "en_US_POSIX")
+        stampFormatter.timeZone = timeZone
+        stampFormatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = stampFormatter.string(from: timestamp)
+
+        let assetsDir = rootDirectory
+            .appendingPathComponent("assets", isDirectory: true)
+            .appendingPathComponent(monthFolder, isDirectory: true)
+        try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+
+        let stem = "pasted-\(stamp)"
+        let safeExt = Self.sanitizeExtension(fileExtension)
+
+        var targetURL = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: nil)
+        var counter = 2
+        while fileManager.fileExists(atPath: targetURL.path) {
+            targetURL = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: counter)
+            counter += 1
+        }
+
+        try data.write(to: targetURL, options: .atomic)
+        let filename = targetURL.lastPathComponent
+        let relPath = "assets/\(monthFolder)/\(filename)"
+        return AttachmentRef(relativePath: relPath, originalFilename: filename)
+    }
+
     /// Deletes attachment files under `<root>/assets/` that are not referenced by any saved Markdown memory.
     @discardableResult
     public func deleteUnreferencedAttachments(_ attachments: [AttachmentRef]) throws -> [AttachmentRef] {
@@ -207,16 +265,22 @@ public final class MemoryStore: @unchecked Sendable {
         return deleted
     }
 
-    /// Saves a `MemoryDraft` as a Markdown file with YAML frontmatter under `<root>/<category>/`.
-    public func save(
-        draft: MemoryDraft,
+    private struct PlannedSaveTarget {
+        let resolvedCategory: String
+        let effectiveTitle: String
+        let categoryDir: URL
+        let fileURL: URL
+        let relativePath: String
+    }
+
+    private func resolveSaveTarget(
+        for draft: MemoryDraft,
         taxonomy: Taxonomy,
-        language: ResolvedLanguage = .zhHans
-    ) throws -> SavedMemoryResult {
-        let timestamp = now()
+        language: ResolvedLanguage,
+        timestamp: Date
+    ) -> PlannedSaveTarget {
         let resolvedCategory = taxonomy.resolveCategory(draft.category)
         let categoryDir = rootDirectory.appendingPathComponent(resolvedCategory, isDirectory: true)
-        try fileManager.createDirectory(at: categoryDir, withIntermediateDirectories: true)
 
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -224,30 +288,77 @@ public final class MemoryStore: @unchecked Sendable {
         dateFormatter.dateFormat = "yyyy-MM-dd"
         let datePrefix = dateFormatter.string(from: timestamp)
 
-        let effectiveTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmedTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = trimmedTitle.isEmpty
             ? L10n.untitledNote.text(language)
-            : draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmedTitle
         let sanitizedTitle = Self.sanitizeTitleForFilename(effectiveTitle)
         let fileURL = resolveUniqueFileURL(
             in: categoryDir,
             datePrefix: datePrefix,
             sanitizedTitle: sanitizedTitle
         )
+        let relativePath = "\(resolvedCategory)/\(fileURL.lastPathComponent)"
+        return PlannedSaveTarget(
+            resolvedCategory: resolvedCategory,
+            effectiveTitle: effectiveTitle,
+            categoryDir: categoryDir,
+            fileURL: fileURL,
+            relativePath: relativePath
+        )
+    }
 
-        let renderedBody = renderBody(for: draft, language: language)
+    /// Returns the relative path where `draft` would be saved right now, including collision suffixes (`-2`, `-3`, ...).
+    public func plannedRelativePath(
+        for draft: MemoryDraft,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans
+    ) -> String {
+        resolveSaveTarget(
+            for: draft,
+            taxonomy: taxonomy,
+            language: language,
+            timestamp: now()
+        ).relativePath
+    }
+
+    /// Saves a `MemoryDraft` as a Markdown file with YAML frontmatter under `<root>/<category>/`.
+    public func save(
+        draft: MemoryDraft,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        source: String = "knot",
+        includeRawRecord: Bool = true
+    ) throws -> SavedMemoryResult {
+        let timestamp = now()
+        let target = resolveSaveTarget(
+            for: draft,
+            taxonomy: taxonomy,
+            language: language,
+            timestamp: timestamp
+        )
+        try fileManager.createDirectory(at: target.categoryDir, withIntermediateDirectories: true)
+
+        let renderedBody = renderBody(
+            for: draft,
+            language: language,
+            includeRawRecord: includeRawRecord
+        )
         let effectiveModel: String? = (draft.status == .raw) ? nil : draft.model
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSource = trimmedSource.isEmpty ? "knot" : trimmedSource
 
         let note = MemoryNote(
             id: generateID(date: timestamp),
-            title: effectiveTitle,
-            category: resolvedCategory,
+            title: target.effectiveTitle,
+            category: target.resolvedCategory,
             tags: normalizeTags(draft.tags),
             summary: draft.summary.trimmingCharacters(in: .whitespacesAndNewlines),
             created: timestamp,
             updated: timestamp,
             status: draft.status,
             model: effectiveModel,
-            source: "knot",
+            source: effectiveSource,
             body: renderedBody
         )
 
@@ -255,10 +366,48 @@ public final class MemoryStore: @unchecked Sendable {
         if !markdown.hasSuffix("\n") {
             markdown += "\n" // POSIX text files end with a newline; some tools drop the last line otherwise
         }
-        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+        try markdown.write(to: target.fileURL, atomically: true, encoding: .utf8)
 
-        let relativePath = "\(resolvedCategory)/\(fileURL.lastPathComponent)"
-        return SavedMemoryResult(note: note, fileURL: fileURL, relativePath: relativePath)
+        return SavedMemoryResult(note: note, fileURL: target.fileURL, relativePath: target.relativePath)
+    }
+
+    /// Acquires `<root>/.knot/.lock`, saves the draft, rebuilds `INDEX.md` and `AGENTS.md`,
+    /// then releases the lock. Rebuilding the index failing does not fail the save; the error
+    /// is returned on `SaveAndReindexResult.indexError`.
+    public func saveAndRebuildIndex(
+        draft: MemoryDraft,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        source: String = "knot",
+        includeRawRecord: Bool = true,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> SaveAndReindexResult {
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            let saved = try save(
+                draft: draft,
+                taxonomy: taxonomy,
+                language: language,
+                source: source,
+                includeRawRecord: includeRawRecord
+            )
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(
+                    store: self,
+                    taxonomy: taxonomy,
+                    language: language
+                )
+            } catch {
+                capturedIndexError = error
+            }
+            return SaveAndReindexResult(saved: saved, indexError: capturedIndexError)
+        }
     }
 
     /// Scans all category subdirectories under `rootDirectory` and decodes `.md` files.
@@ -374,7 +523,11 @@ public final class MemoryStore: @unchecked Sendable {
         return contents
     }
 
-    private func renderBody(for draft: MemoryDraft, language: ResolvedLanguage) -> String {
+    private func renderBody(
+        for draft: MemoryDraft,
+        language: ResolvedLanguage,
+        includeRawRecord: Bool
+    ) -> String {
         var sections: [String] = []
 
         let mainBody = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -393,7 +546,7 @@ public final class MemoryStore: @unchecked Sendable {
             sections.append(links.joined(separator: "\n"))
         }
 
-        if draft.status == .organized {
+        if includeRawRecord && draft.status == .organized {
             let trimmedRaw = draft.rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedRaw.isEmpty || !draft.qaHistory.isEmpty {
                 var rawBlock: [String] = ["## \(L10n.noteRawRecordHeading.text(language))"]

@@ -113,6 +113,22 @@ public final class OpenAICompatibleClient: Sendable {
         }
     }
 
+    /// Builds provider-compatible thinking/reasoning parameters for the given `ThinkingMode`.
+    public static func thinkingParameters(for mode: ThinkingMode) -> [String: Any] {
+        switch mode {
+        case .off:
+            return ["chat_template_kwargs": ["enable_thinking": false]]
+        case .auto:
+            return [:]
+        case .low:
+            return ["reasoning_effort": "low"]
+        case .medium:
+            return ["reasoning_effort": "medium"]
+        case .high:
+            return ["reasoning_effort": "high"]
+        }
+    }
+
     // MARK: - Internal Helpers
 
     private func sendAndParse(
@@ -126,7 +142,7 @@ public final class OpenAICompatibleClient: Sendable {
         let bodyData = try buildRequestBody(
             model: model,
             messages: messages,
-            disableThinking: config.disableThinking
+            thinkingMode: config.thinkingMode
         )
 
         var headers: [String: String] = [
@@ -160,7 +176,7 @@ public final class OpenAICompatibleClient: Sendable {
     private func buildRequestBody(
         model: String,
         messages: [ChatMessage],
-        disableThinking: Bool
+        thinkingMode: ThinkingMode
     ) throws -> Data {
         var payload: [String: Any] = [
             "model": model,
@@ -168,8 +184,8 @@ public final class OpenAICompatibleClient: Sendable {
             "temperature": temperature,
             "max_tokens": maxTokens,
         ]
-        if disableThinking {
-            payload["chat_template_kwargs"] = ["enable_thinking": false]
+        for (key, value) in Self.thinkingParameters(for: thinkingMode) {
+            payload[key] = value
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }

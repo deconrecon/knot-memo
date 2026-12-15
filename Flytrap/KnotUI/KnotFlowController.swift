@@ -13,10 +13,17 @@ final class KnotFlowController: ObservableObject {
     @Published var lastSavedRelativePath: String?
     @Published var showOpenSettingsHint: Bool = false
 
+    // UI coordination signals (do not affect reducer state or persistence)
+    @Published var grillingFocusedIndex: Int = 0
+    @Published var grillingAdvanceSignal: Int = 0
+    @Published var previewCategoryMenuSignal: Int = 0
+    @Published var previewAddTagSignal: Int = 0
+
     let settingsStore: KnotSettingsStore
 
     var onOpenSettings: (() -> Void)?
     var onSyncTextToAppState: ((String) -> Void)?
+    var onMemorySaved: ((String) -> Void)?
 
     private let llmClient: OpenAICompatibleClient
     private let persistenceURL: URL
@@ -121,6 +128,58 @@ final class KnotFlowController: ObservableObject {
         }
     }
 
+    /// ⌘L in preview state: open the category picker menu.
+    func handleCommandL() {
+        if case .preview = state {
+            previewCategoryMenuSignal &+= 1
+        }
+    }
+
+    /// ⌘T in preview state: focus the inline add-tag field.
+    func handleCommandT() {
+        if case .preview = state {
+            previewAddTagSignal &+= 1
+        }
+    }
+
+    /// Advances to the next grilling question (or submits on the last question).
+    func triggerNextGrillingQuestion() {
+        if case .grilling = state {
+            grillingAdvanceSignal &+= 1
+        }
+    }
+
+    /// Computes the relative path where `draft` would currently be saved (including `-2` suffixes).
+    func plannedRelativePath(for draft: MemoryDraft) -> String {
+        let rootURL = settingsStore.rootDirectoryURL
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("knot-unconfigured-preview", isDirectory: true)
+        let store = MemoryStore(rootDirectory: rootURL)
+        return store.plannedRelativePath(
+            for: draft,
+            taxonomy: settingsStore.taxonomy,
+            language: settingsStore.resolvedLanguage
+        )
+    }
+
+    /// Sets panel state directly for offscreen debug gallery rendering without side effects.
+    func applyDebugGalleryState(
+        _ newState: KnotFlowState,
+        toastMessage: String? = nil,
+        toastIsError: Bool = false,
+        showOpenSettingsHint: Bool = false,
+        lastSavedRelativePath: String? = nil,
+        grillingFocusedIndex: Int = 0
+    ) {
+        toastTimer?.invalidate()
+        toastTimer = nil
+        state = newState
+        self.toastMessage = toastMessage
+        self.toastIsError = toastIsError
+        self.showOpenSettingsHint = showOpenSettingsHint
+        self.lastSavedRelativePath = lastSavedRelativePath
+        self.grillingFocusedIndex = grillingFocusedIndex
+    }
+
     /// Updates composing text from speech dictation without triggering loops.
     func syncDictatedText(_ text: String) {
         guard case .composing(let ctx) = state, ctx.rawInput != text else { return }
@@ -149,6 +208,29 @@ final class KnotFlowController: ObservableObject {
                     isError: true
                 )
             }
+        }
+    }
+
+    /// Writes pasted PNG image data into `<root>/assets/YYYY-MM/` and attaches it to the composing draft.
+    func importPastedImage(data: Data) {
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(
+                settingsStore.t(.errorMissingRootDirectory),
+                isError: true,
+                showSettingsAction: true
+            )
+            return
+        }
+
+        let store = MemoryStore(rootDirectory: rootURL)
+        do {
+            let ref = try store.importAttachment(data: data, fileExtension: "png")
+            send(.addAttachment(ref))
+        } catch {
+            showToast(
+                settingsStore.tf(.errorAttachmentImportFailed, error.localizedDescription),
+                isError: true
+            )
         }
     }
 
@@ -381,6 +463,7 @@ final class KnotFlowController: ObservableObject {
 
         case .notifySaved(let relativePath):
             onSyncTextToAppState?("")
+            onMemorySaved?(relativePath)
             showToast(
                 settingsStore.tf(.savedToast, relativePath),
                 isError: false,
@@ -476,31 +559,19 @@ final class KnotFlowController: ObservableObject {
         Task { [weak self] in
             do {
                 let store = MemoryStore(rootDirectory: rootURL)
-                let saved = try store.save(
+                let outcome = try store.saveAndRebuildIndex(
                     draft: draft,
                     taxonomy: taxonomySnapshot,
                     language: languageSnapshot
                 )
-                // The note is on disk at this point: an index failure must not be
-                // reported as a failed save, or the user saves again and gets a "-2" duplicate.
-                var indexError: Error?
-                do {
-                    try IndexBuilder(rootDirectory: rootURL).rebuildAll(
-                        store: store,
-                        taxonomy: taxonomySnapshot,
-                        language: languageSnapshot
-                    )
-                } catch {
-                    indexError = error
-                }
                 await MainActor.run {
                     guard let self else { return }
-                    self.send(.saveSucceeded(relativePath: saved.relativePath))
-                    if let indexError {
+                    self.send(.saveSucceeded(relativePath: outcome.saved.relativePath))
+                    if let indexError = outcome.indexError {
                         self.showToast(
                             self.settingsStore.tf(.settingsIndexRebuildFailed, indexError.localizedDescription),
                             isError: true,
-                            savedRelativePath: saved.relativePath
+                            savedRelativePath: outcome.saved.relativePath
                         )
                     }
                 }

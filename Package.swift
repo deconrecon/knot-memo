@@ -14,20 +14,30 @@ let appTargetSwiftSettings: [SwiftSetting] = [
     .unsafeFlags(["-strict-concurrency=minimal"])
 ]
 
-// KNOT-HOOK: add KnotCore + KnotCoreTests and guard XCTest-based FlytrapTests behind KNOT_WITH_XCTEST=1
+// KNOT-HOOK: add KnotCore, KnotMCPCore, knot-mcp, KnotCoreTests and guard XCTest-based FlytrapTests behind KNOT_WITH_XCTEST=1
 var packageTargets: [Target] = [
     .target(
         name: "KnotCore",
         path: "KnotCore",
         swiftSettings: appTargetSwiftSettings
     ),
+    .target( // KNOT-HOOK
+        name: "KnotMCPCore",
+        dependencies: ["KnotCore"],
+        path: "KnotMCPCore"
+    ),
+    .executableTarget( // KNOT-HOOK
+        name: "knot-mcp",
+        dependencies: ["KnotCore", "KnotMCPCore"],
+        path: "KnotMCP"
+    ),
     .executableTarget(
         name: "Flytrap",
         dependencies: ["HotKey", "KnotCore"], // KNOT-HOOK
         path: "Flytrap",
-        // These are bundled into the .app by Flytrap.xcodeproj's
-        // Resources build phase. SwiftPM has no equivalent of that
-        // phase — without exclude, it warns about "unhandled files".
+        // Leftover upstream (Flytrap) resources that the Knot app bundle does not use;
+        // scripts/build-app.sh assembles the bundle from packaging/ instead.
+        // Without exclude, SwiftPM warns about "unhandled files".
         exclude: [
             "Info.plist",
             "Flytrap.icns",
@@ -38,7 +48,7 @@ var packageTargets: [Target] = [
     ),
     .testTarget(
         name: "KnotCoreTests",
-        dependencies: ["KnotCore"],
+        dependencies: ["KnotCore", "KnotMCPCore"], // KNOT-HOOK
         path: "KnotCoreTests" // KNOT-HOOK: no unsafeFlags here; with them swift-testing macros fail to load on a clean build (scripts/test.sh also passes the plugin path)
     )
 ]
@@ -59,12 +69,14 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "KnotCore", targets: ["KnotCore"]), // KNOT-HOOK
+        .library(name: "KnotMCPCore", targets: ["KnotMCPCore"]), // KNOT-HOOK
+        .executable(name: "knot-mcp", targets: ["knot-mcp"]), // KNOT-HOOK
         .executable(name: "Flytrap", targets: ["Flytrap"])
     ],
     dependencies: [
         .package(url: "https://github.com/soffes/HotKey", from: "0.2.1")
     ],
     targets: packageTargets, // KNOT-HOOK
-    // Pin language version to match Flytrap.xcodeproj's SWIFT_VERSION = 5.0.
+    // Swift 5 language mode (the upstream project was written for it).
     swiftLanguageVersions: [.v5]
 )

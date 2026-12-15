@@ -29,6 +29,7 @@ final class KnotSettingsStore: ObservableObject {
             }
             if oldValue.primaryHotkey != config.primaryHotkey
                 || oldValue.enableLegacyAgentMode != config.enableLegacyAgentMode
+                || oldValue.enableDictation != config.enableDictation
             {
                 onHotkeySettingsChanged?()
             }

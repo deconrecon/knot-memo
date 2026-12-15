@@ -14,6 +14,22 @@ public enum AppAppearance: String, Codable, CaseIterable, Sendable, Equatable {
     case dark
 }
 
+/// Visual theme for the capture panel.
+public enum AppTheme: String, Codable, CaseIterable, Sendable, Equatable {
+    case paper
+    case ruler
+    case clear
+}
+
+/// Controls model reasoning / thinking depth.
+public enum ThinkingMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case off
+    case auto
+    case low
+    case medium
+    case high
+}
+
 /// Pure data configuration for Knot. Secrets (API keys) are stored separately in KeychainStore.
 public struct KnotConfig: Codable, Equatable, Sendable {
     public static let minTimeoutSeconds = 30
@@ -27,7 +43,7 @@ public struct KnotConfig: Codable, Equatable, Sendable {
     public var rootDirectoryPath: String
     public var baseURL: String
     public var modelName: String
-    public var disableThinking: Bool
+    public var thinkingMode: ThinkingMode
     public var timeoutSeconds: Int
     public var maxGrillRounds: Int
     public var primaryHotkey: HotkeyPreset
@@ -36,12 +52,20 @@ public struct KnotConfig: Codable, Equatable, Sendable {
     public var launchAtLogin: Bool
     public var enableLegacyAgentMode: Bool
     public var appearance: AppAppearance
+    public var theme: AppTheme
+    /// Voice input (microphone button and ⌃⇧Space). Off by default: the button is easy to hit by accident.
+    public var enableDictation: Bool
+
+    /// Backwards-compatible read-only view of `thinkingMode == .off`.
+    public var disableThinking: Bool {
+        thinkingMode == .off
+    }
 
     public init(
         rootDirectoryPath: String = "",
         baseURL: String = "",
         modelName: String = "",
-        disableThinking: Bool = true,
+        thinkingMode: ThinkingMode = .off,
         timeoutSeconds: Int = KnotConfig.defaultTimeoutSeconds,
         maxGrillRounds: Int = KnotConfig.defaultMaxGrillRounds,
         primaryHotkey: HotkeyPreset = .controlOptionK,
@@ -49,12 +73,14 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         interfaceLanguage: AppLanguage = .system,
         launchAtLogin: Bool = false,
         enableLegacyAgentMode: Bool = false,
-        appearance: AppAppearance = .system
+        appearance: AppAppearance = .system,
+        theme: AppTheme = .paper,
+        enableDictation: Bool = false
     ) {
         self.rootDirectoryPath = rootDirectoryPath
         self.baseURL = baseURL
         self.modelName = modelName
-        self.disableThinking = disableThinking
+        self.thinkingMode = thinkingMode
         self.timeoutSeconds = timeoutSeconds
         self.maxGrillRounds = maxGrillRounds
         self.primaryHotkey = primaryHotkey
@@ -63,12 +89,14 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         self.launchAtLogin = launchAtLogin
         self.enableLegacyAgentMode = enableLegacyAgentMode
         self.appearance = appearance
+        self.theme = theme
+        self.enableDictation = enableDictation
     }
 
     private enum CodingKeys: String, CodingKey {
-        case rootDirectoryPath, baseURL, modelName, disableThinking, timeoutSeconds, maxGrillRounds
+        case rootDirectoryPath, baseURL, modelName, thinkingMode, disableThinking, timeoutSeconds, maxGrillRounds
         case primaryHotkey, transcriptionLanguage, interfaceLanguage, launchAtLogin, enableLegacyAgentMode
-        case appearance
+        case appearance, theme, enableDictation
     }
 
     /// Tolerant decoding: a key that is missing (saved by an older version) or holds a value this
@@ -80,11 +108,21 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
             (try? container.decodeIfPresent(T.self, forKey: key)) ?? fallback
         }
+
+        let resolvedThinkingMode: ThinkingMode
+        if container.contains(.thinkingMode) {
+            resolvedThinkingMode = (try? container.decodeIfPresent(ThinkingMode.self, forKey: .thinkingMode)) ?? .off
+        } else if let legacyDisable = try? container.decodeIfPresent(Bool.self, forKey: .disableThinking) {
+            resolvedThinkingMode = legacyDisable ? .off : .auto
+        } else {
+            resolvedThinkingMode = .off
+        }
+
         self.init(
             rootDirectoryPath: value(.rootDirectoryPath, defaults.rootDirectoryPath),
             baseURL: value(.baseURL, defaults.baseURL),
             modelName: value(.modelName, defaults.modelName),
-            disableThinking: value(.disableThinking, defaults.disableThinking),
+            thinkingMode: resolvedThinkingMode,
             timeoutSeconds: value(.timeoutSeconds, defaults.timeoutSeconds),
             maxGrillRounds: value(.maxGrillRounds, defaults.maxGrillRounds),
             primaryHotkey: value(.primaryHotkey, defaults.primaryHotkey),
@@ -92,8 +130,28 @@ public struct KnotConfig: Codable, Equatable, Sendable {
             interfaceLanguage: value(.interfaceLanguage, defaults.interfaceLanguage),
             launchAtLogin: value(.launchAtLogin, defaults.launchAtLogin),
             enableLegacyAgentMode: value(.enableLegacyAgentMode, defaults.enableLegacyAgentMode),
-            appearance: value(.appearance, defaults.appearance)
+            appearance: value(.appearance, defaults.appearance),
+            theme: value(.theme, defaults.theme),
+            enableDictation: value(.enableDictation, defaults.enableDictation)
         )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(rootDirectoryPath, forKey: .rootDirectoryPath)
+        try container.encode(baseURL, forKey: .baseURL)
+        try container.encode(modelName, forKey: .modelName)
+        try container.encode(thinkingMode, forKey: .thinkingMode)
+        try container.encode(timeoutSeconds, forKey: .timeoutSeconds)
+        try container.encode(maxGrillRounds, forKey: .maxGrillRounds)
+        try container.encode(primaryHotkey, forKey: .primaryHotkey)
+        try container.encode(transcriptionLanguage, forKey: .transcriptionLanguage)
+        try container.encode(interfaceLanguage, forKey: .interfaceLanguage)
+        try container.encode(launchAtLogin, forKey: .launchAtLogin)
+        try container.encode(enableLegacyAgentMode, forKey: .enableLegacyAgentMode)
+        try container.encode(appearance, forKey: .appearance)
+        try container.encode(theme, forKey: .theme)
+        try container.encode(enableDictation, forKey: .enableDictation)
     }
 
     public var clampedTimeoutSeconds: Int {

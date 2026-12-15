@@ -35,7 +35,7 @@ struct LiveFlowAcceptanceTests {
             rootDirectoryPath: root.path,
             baseURL: try #require(env["KNOT_LLM_BASE_URL"]),
             modelName: try #require(env["KNOT_LLM_MODEL"]),
-            disableThinking: disableThinking,
+            thinkingMode: disableThinking ? .off : .auto,
             timeoutSeconds: 180
         )
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

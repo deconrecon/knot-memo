@@ -2,204 +2,161 @@ import AppKit
 import KnotCore
 import SwiftUI
 
-/// Follow-up questioning view (`grilling` state) with collapsible original input
-/// and Tab-navigable answer inputs (auto-focusing the first field).
+/// Follow-up questioning view (`grilling` state): compact original input header
+/// and theme-styled answer inputs with Return-to-next and Backspace-to-return support.
 struct KnotQuestionsView: View {
     let context: GrillingContext
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var settings: KnotSettingsStore
+    /// Optional forced highlight index for static offscreen gallery rendering.
+    var forcedHighlightIndex: Int? = nil
 
-    @State private var isOriginalExpanded = false
+    @Environment(\.knotTheme) private var theme
     @FocusState private var focusedIndex: Int?
 
+    private var activeIndex: Int {
+        if let forced = forcedHighlightIndex {
+            return forced
+        }
+        return focusedIndex ?? controller.grillingFocusedIndex
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            originalInputSection
+        VStack(alignment: .leading, spacing: 14) {
+            // Top single-line original input reference
+            HStack(spacing: 8) {
+                Text(settings.t(.labelOriginalShort))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(theme.text2)
+                    .fixedSize()
+                Text(context.rawInput.replacingOccurrences(of: "\n", with: " "))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(theme.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
 
-            Text(settings.t(.grillingTitle))
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.primary)
-
+            // Question list
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 16) {
                     ForEach(Array(context.questions.enumerated()), id: \.element.id) { index, question in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(alignment: .top, spacing: 6) {
-                                Text(verbatim: "\(index + 1).")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.purple)
-                                Text(question.prompt)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(.primary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            TextField(
-                                settings.t(.answerPlaceholder),
-                                text: answerBinding(at: index)
-                            )
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12.5))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(
-                                        focusedIndex == index
-                                            ? Color.purple
-                                            : Color(nsColor: .separatorColor),
-                                        lineWidth: 1
-                                    )
-                            )
-                            .focused($focusedIndex, equals: index)
-                            .onSubmit {
-                                if index + 1 < context.questions.count {
-                                    focusedIndex = index + 1
-                                } else {
-                                    controller.send(.submitAnswers)
-                                }
-                            }
-                        }
+                        questionRow(index: index, question: question)
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .frame(maxHeight: 280)
-
-            actionRow
+            .frame(maxHeight: 460)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 16)
-        .padding(.bottom, 10)
         .onAppear {
-            if !context.questions.isEmpty {
-                DispatchQueue.main.async {
-                    focusedIndex = 0
-                }
+            guard forcedHighlightIndex == nil, !context.questions.isEmpty else { return }
+            controller.grillingFocusedIndex = 0
+            DispatchQueue.main.async {
+                focusedIndex = 0
             }
         }
         .onChange(of: context.round) { _, _ in
-            if !context.questions.isEmpty {
-                DispatchQueue.main.async {
-                    focusedIndex = 0
-                }
+            guard forcedHighlightIndex == nil, !context.questions.isEmpty else { return }
+            controller.grillingFocusedIndex = 0
+            DispatchQueue.main.async {
+                focusedIndex = 0
             }
+        }
+        .onChange(of: focusedIndex) { _, newValue in
+            if let idx = newValue {
+                controller.grillingFocusedIndex = idx
+            }
+        }
+        .onChange(of: controller.grillingAdvanceSignal) { _, _ in
+            advanceFromCurrentQuestion()
         }
     }
 
-    private var originalInputSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    isOriginalExpanded.toggle()
-                }
-            }) {
-                HStack(spacing: 6) {
-                    Image(systemName: isOriginalExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Text(settings.t(.originalInput))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                    if !isOriginalExpanded {
-                        Text(context.rawInput.replacingOccurrences(of: "\n", with: " "))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+    private func questionRow(index: Int, question: GrillQuestion) -> some View {
+        let isFocused = (activeIndex == index)
+        let answerText = context.answers.indices.contains(index) ? context.answers[index] : ""
+        let isUnreached = index > activeIndex && answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-            if isOriginalExpanded {
-                ScrollView {
-                    Text(context.rawInput)
-                        .font(.system(size: 12))
-                        .foregroundColor(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxHeight: 84)
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
-            }
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(question.prompt)
+                .font(.system(size: 14, weight: isFocused ? .semibold : .regular))
+                .foregroundColor(isUnreached ? theme.text2 : theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+
+            themedAnswerField(index: index, isFocused: isFocused)
         }
     }
 
-    private var actionRow: some View {
-        HStack(spacing: 8) {
-            Button(action: { controller.send(.backToInput) }) {
-                Text(settings.t(.backToInput))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
+    @ViewBuilder
+    private func themedAnswerField(index: Int, isFocused: Bool) -> some View {
+        let field = TextField(
+            settings.t(.answerPlaceholder),
+            text: answerBinding(at: index)
+        )
+        .textFieldStyle(.plain)
+        .font(.system(size: 14))
+        .foregroundColor(theme.text)
+        .tint(theme.accent)
+        .focused($focusedIndex, equals: index)
+        .onSubmit {
+            advance(from: index)
+        }
 
-            Spacer()
-
-            Button(action: { controller.send(.skipGrilling) }) {
-                HStack(spacing: 4) {
-                    Text(settings.t(.skipGrilling))
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text(verbatim: "⌘K")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
+        switch theme.inputStyle {
+        case .underlineAccent:
+            field
+                .padding(.vertical, 5)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(isFocused ? theme.accent : theme.line)
+                        .frame(height: isFocused ? 1.5 : 1)
                 }
-                .foregroundColor(.primary)
-                .padding(.horizontal, 10)
+
+        case .underlinePrimary:
+            field
+                .padding(.vertical, 5)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(isFocused ? theme.text : theme.line)
+                        .frame(height: isFocused ? 1.5 : 1)
+                }
+
+        case .systemBox:
+            field
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.surface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            isFocused ? theme.accent : theme.line,
+                            lineWidth: isFocused ? 1 : 0.5
+                        )
                 )
-            }
-            .buttonStyle(.plain)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .stroke(theme.accent.opacity(isFocused ? 0.25 : 0), lineWidth: 3)
+                        .padding(-1.5)
+                )
+                .padding(2)
+        }
+    }
 
-            Button(action: { controller.send(.submitAnswers) }) {
-                HStack(spacing: 4) {
-                    Text(settings.t(.submitAnswers))
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(verbatim: "⌘↩")
-                        .font(.system(size: 10, design: .monospaced))
-                        .opacity(0.8)
-                }
-                .foregroundColor(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.purple)
-                )
-            }
-            .buttonStyle(.plain)
+    private func advanceFromCurrentQuestion() {
+        advance(from: activeIndex)
+    }
+
+    private func advance(from index: Int) {
+        if index + 1 < context.questions.count {
+            let next = index + 1
+            controller.grillingFocusedIndex = next
+            focusedIndex = next
+        } else {
+            controller.send(.submitAnswers)
         }
     }
 

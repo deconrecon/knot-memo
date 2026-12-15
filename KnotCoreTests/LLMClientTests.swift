@@ -81,8 +81,8 @@ struct LLMClientTests {
         #expect(user.contains("下午三点"))
     }
 
-    @Test("Builds OpenAI-compatible payload without Authorization when API key is empty")
-    func requestFormatAndDisableThinking() async throws {
+    @Test("Builds OpenAI-compatible payload without Authorization when API key is empty and applies thinkingMode")
+    func requestFormatAndThinkingMode() async throws {
         let responseBody = try makeChatCompletionData(
             content: #"{"action":"ask","questions":["预约几点？"]}"#
         )
@@ -94,7 +94,7 @@ struct LLMClientTests {
         var config = KnotConfig(
             baseURL: "http://127.0.0.1:8080/v1/",
             modelName: "example-model",
-            disableThinking: true,
+            thinkingMode: .off,
             timeoutSeconds: 90
         )
 
@@ -121,9 +121,10 @@ struct LLMClientTests {
         #expect(bodyObj["response_format"] == nil)
         let kwargs = try #require(bodyObj["chat_template_kwargs"] as? [String: Any])
         #expect(kwargs["enable_thinking"] as? Bool == false)
+        #expect(bodyObj["reasoning_effort"] == nil)
 
-        // Verify Authorization header when API key is set and chat_template_kwargs omitted when disableThinking=false
-        config.disableThinking = false
+        // Verify Authorization header when API key is set and both thinking keys omitted when thinkingMode == .auto
+        config.thinkingMode = .auto
         let transport2 = MockLLMTransport(results: [
             .success(LLMHTTPResponse(statusCode: 200, body: responseBody))
         ])
@@ -133,6 +134,42 @@ struct LLMClientTests {
         #expect(req2.headers["Authorization"] == "Bearer test-token-placeholder")
         let bodyObj2 = try #require(try JSONSerialization.jsonObject(with: req2.body) as? [String: Any])
         #expect(bodyObj2["chat_template_kwargs"] == nil)
+        #expect(bodyObj2["reasoning_effort"] == nil)
+
+        // Verify reasoning_effort == "high" when thinkingMode == .high
+        config.thinkingMode = .high
+        let transport3 = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: responseBody))
+        ])
+        let client3 = OpenAICompatibleClient(transport: transport3)
+        _ = try await client3.complete(context: context, config: config, apiKey: nil)
+        let req3 = try #require(transport3.recordedRequests.first)
+        let bodyObj3 = try #require(try JSONSerialization.jsonObject(with: req3.body) as? [String: Any])
+        #expect(bodyObj3["chat_template_kwargs"] == nil)
+        #expect(bodyObj3["reasoning_effort"] as? String == "high")
+    }
+
+    @Test("thinkingParameters returns expected payload fragment for all five ThinkingMode values")
+    func thinkingParametersForAllModes() throws {
+        let offParams = OpenAICompatibleClient.thinkingParameters(for: .off)
+        #expect(offParams.count == 1)
+        let offKwargs = try #require(offParams["chat_template_kwargs"] as? [String: Bool])
+        #expect(offKwargs == ["enable_thinking": false])
+
+        let autoParams = OpenAICompatibleClient.thinkingParameters(for: .auto)
+        #expect(autoParams.isEmpty)
+
+        let lowParams = OpenAICompatibleClient.thinkingParameters(for: .low)
+        #expect(lowParams.count == 1)
+        #expect(lowParams["reasoning_effort"] as? String == "low")
+
+        let mediumParams = OpenAICompatibleClient.thinkingParameters(for: .medium)
+        #expect(mediumParams.count == 1)
+        #expect(mediumParams["reasoning_effort"] as? String == "medium")
+
+        let highParams = OpenAICompatibleClient.thinkingParameters(for: .high)
+        #expect(highParams.count == 1)
+        #expect(highParams["reasoning_effort"] as? String == "high")
     }
 
     @Test("Retries once on invalid JSON and succeeds on second response")
@@ -362,7 +399,7 @@ struct LLMClientTests {
         let config = KnotConfig(
             baseURL: baseURL,
             modelName: model,
-            disableThinking: true,
+            thinkingMode: .off,
             timeoutSeconds: 180
         )
         let client = OpenAICompatibleClient()

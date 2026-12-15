@@ -18,7 +18,9 @@ protocol TranscriptionProvider {
 
 final class MacOSDictationService: NSObject, TranscriptionProvider {
     weak var delegate: TranscriptionDelegate?
-    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    // KNOT-HOOK: read dictation locale from settings instead of hardcoding en-US
+    var localeIdentifierProvider: (() -> String)?
+    private var speechRecognizer: SFSpeechRecognizer?
     private let audioEngine = AVAudioEngine()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -36,6 +38,15 @@ final class MacOSDictationService: NSObject, TranscriptionProvider {
         if isListening {
             cleanupAudio()
         }
+
+        // KNOT-HOOK: initialize recognizer using configured dictation language
+        let localeID = localeIdentifierProvider?() ?? "zh-CN"
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID))
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        guard let recognizer else {
+            throw TranscriptionError.setupFailed
+        }
+        speechRecognizer = recognizer
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true

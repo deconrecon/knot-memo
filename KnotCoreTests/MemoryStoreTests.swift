@@ -1,0 +1,236 @@
+import Foundation
+import KnotCore
+import Testing
+
+@Suite("MemoryStore")
+struct MemoryStoreTests {
+    private let utcPlus8 = TimeZone(secondsFromGMT: 8 * 3600)!
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knot-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func fixedDate(day: Int = 15, hour: Int = 14, minute: Int = 23, second: Int = 1) -> Date {
+        var c = DateComponents()
+        c.calendar = Calendar(identifier: .gregorian)
+        c.timeZone = utcPlus8
+        c.year = 2026
+        c.month = 12
+        c.day = day
+        c.hour = hour
+        c.minute = minute
+        c.second = second
+        return c.date!
+    }
+
+    @Test("Sanitizes forbidden filename characters, newlines, and truncates to 40 chars")
+    func sanitizeTitle() {
+        let dirty = "a/b\\c:d*e?f\"g<h>i|j\n第二行"
+        let cleaned = MemoryStore.sanitizeTitleForFilename(dirty)
+        #expect(cleaned == "abcdefghij第二行")
+
+        let longTitle = String(repeating: "测", count: 55)
+        let truncated = MemoryStore.sanitizeTitleForFilename(longTitle)
+        #expect(truncated.count == 40)
+
+        let onlyForbidden = "///:::***\n"
+        #expect(MemoryStore.sanitizeTitleForFilename(onlyForbidden) == "untitled")
+    }
+
+    @Test("Generates deterministic IDs and deduplicates colliding filenames with -2, -3")
+    func saveAndDeduplicateFilenames() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let date = fixedDate()
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { date },
+            timeZone: utcPlus8,
+            randomHex: { "7f3a" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let draft = MemoryDraft(
+            title: "端口分工：8000 只查状态",
+            category: "工作",
+            tags: ["#本地模型", "网关", "本地模型"],
+            summary: "一句话摘要",
+            body: "整理后的正文。",
+            rawInput: "8000只查状态，推理走网关",
+            qaHistory: [QATurn(question: "网关端口是多少？", answer: "默认本地转发端口")],
+            status: .organized,
+            model: "sample-model"
+        )
+
+        let first = try store.save(draft: draft, taxonomy: taxonomy)
+        let second = try store.save(draft: draft, taxonomy: taxonomy)
+        let third = try store.save(draft: draft, taxonomy: taxonomy)
+
+        #expect(first.note.id == "knot-20261215-142301-7f3a")
+        #expect(first.relativePath == "工作/2026-12-15-端口分工：8000 只查状态.md")
+        #expect(second.relativePath == "工作/2026-12-15-端口分工：8000 只查状态-2.md")
+        #expect(third.relativePath == "工作/2026-12-15-端口分工：8000 只查状态-3.md")
+        #expect(first.note.tags == ["本地模型", "网关"])
+        #expect(first.note.model == "sample-model")
+
+        let savedText = try String(contentsOf: first.fileURL, encoding: .utf8)
+        #expect(!savedText.contains("privacy:"))
+        #expect(savedText.contains("model: sample-model"))
+        #expect(savedText.contains("## 原始记录"))
+        #expect(savedText.contains("> 8000只查状态，推理走网关"))
+        #expect(savedText.contains("- 问：网关端口是多少？\n  答：默认本地转发端口"))
+    }
+
+    @Test("Falls back unknown category to Inbox, omits privacy line, and clears model for raw notes")
+    func unknownCategoryAndRawNoteFields() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate() },
+            timeZone: utcPlus8,
+            randomHex: { "12ab" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let rawDraft = MemoryDraft(
+            title: "临时想法",
+            category: "不存在的类目",
+            body: "原样记一条",
+            rawInput: "原样记一条",
+            status: .raw,
+            model: "some-model"
+        )
+
+        let saved = try store.save(draft: rawDraft, taxonomy: taxonomy)
+        #expect(saved.note.category == "收件箱")
+        #expect(saved.relativePath.hasPrefix("收件箱/"))
+        #expect(saved.note.model == nil)
+
+        let rawText = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        #expect(!rawText.contains("privacy:"))
+        #expect(!rawText.contains("model:"))
+    }
+
+    @Test("Imports attachments into assets/YYYY-MM/ and computes topTags by frequency")
+    func attachmentsAndTopTags() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let sampleImage = sourceDir.appendingPathComponent("diagram.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: sampleImage)
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate() },
+            timeZone: utcPlus8,
+            randomHex: { "abcd" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let ref1 = try store.importAttachment(from: sampleImage)
+        let ref2 = try store.importAttachment(from: sampleImage)
+        #expect(ref1.relativePath == "assets/2026-12/diagram.png")
+        #expect(ref2.relativePath == "assets/2026-12/diagram-2.png")
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(ref1.relativePath).path))
+
+        let d1 = MemoryDraft(title: "笔记一", category: "研发", tags: ["Swift", "缓存"], body: "内容一", rawInput: "内容一", attachments: [ref1])
+        let d2 = MemoryDraft(title: "笔记二", category: "研发", tags: ["Swift", "测试"], body: "内容二", rawInput: "内容二")
+        let saved1 = try store.save(draft: d1, taxonomy: taxonomy)
+        _ = try store.save(draft: d2, taxonomy: taxonomy)
+
+        let markdown1 = try String(contentsOf: saved1.fileURL, encoding: .utf8)
+        #expect(markdown1.contains("![diagram.png](../assets/2026-12/diagram.png)"))
+
+        let tags = try store.topTags(limit: 30)
+        #expect(tags.first == "Swift")
+        #expect(tags.count == 3)
+    }
+
+    @Test("Deletes unreferenced attachments while preserving files referenced by saved notes")
+    func deleteUnreferencedAttachmentsSafety() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let usedFile = sourceDir.appendingPathComponent("used.png")
+        let orphanFile = sourceDir.appendingPathComponent("orphan image.png")
+        try Data([0x01, 0x02]).write(to: usedFile)
+        try Data([0x03, 0x04]).write(to: orphanFile)
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate() },
+            timeZone: utcPlus8,
+            randomHex: { "55aa" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let usedRef = try store.importAttachment(from: usedFile)
+        let orphanRef = try store.importAttachment(from: orphanFile)
+
+        // Save a note referencing only `usedRef`
+        let draft = MemoryDraft(
+            title: "引用附件的笔记",
+            category: "工作",
+            body: "包含一张图。",
+            rawInput: "包含一张图。",
+            attachments: [usedRef]
+        )
+        _ = try store.save(draft: draft, taxonomy: taxonomy)
+
+        // Attempt to delete both, plus a traversal path that must be ignored
+        let unsafeRef = AttachmentRef(relativePath: "../escape.txt", originalFilename: "escape.txt")
+        let deleted = try store.deleteUnreferencedAttachments([usedRef, orphanRef, unsafeRef])
+
+        #expect(deleted == [orphanRef])
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(usedRef.relativePath).path))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(orphanRef.relativePath).path))
+    }
+
+    @Test("Renders Original Record heading and Q/A labels in English when interface language is English")
+    func saveInEnglishLocalization() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate() },
+            timeZone: utcPlus8,
+            randomHex: { "99cc" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .en)
+
+        let draft = MemoryDraft(
+            title: "",
+            category: "Work",
+            tags: ["sync"],
+            summary: "Weekly sync note",
+            body: "Decided on timeout value.",
+            rawInput: "timeout 120s",
+            qaHistory: [QATurn(question: "Which service?", answer: "Gateway")],
+            status: .organized,
+            model: "sample-model"
+        )
+
+        let saved = try store.save(draft: draft, taxonomy: taxonomy, language: .en)
+        #expect(saved.note.title == "Untitled Memory")
+
+        let content = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        #expect(content.contains("## Original Record"))
+        #expect(content.contains("- Q: Which service?\n  A: Gateway"))
+        #expect(!content.contains("## 原始记录"))
+        #expect(!content.contains("问："))
+        #expect(!content.contains("答："))
+    }
+}

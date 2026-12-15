@@ -1,0 +1,7 @@
+"CFBundleName" = "结绳";
+"CFBundleDisplayName" = "结绳";
+"NSMicrophoneUsageDescription" = "结绳需要使用麦克风以将你的语音记录转录为文字。";
+"NSSpeechRecognitionUsageDescription" = "结绳使用语音识别将你的口述内容转为文字记忆。";
+"NSCalendarsFullAccessUsageDescription" = "开启上游 Agent 模式时，结绳需要访问日历以添加日程事件。";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "开启上游 Agent 模式时，结绳需要写入日历以创建日程事件。";
+"NSRemindersFullAccessUsageDescription" = "开启上游 Agent 模式时，结绳需要访问提醒事项以创建待办提醒。";

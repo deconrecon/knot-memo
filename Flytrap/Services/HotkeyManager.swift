@@ -1,6 +1,7 @@
 // Flytrap/Services/HotkeyManager.swift
 import HotKey
 import Carbon
+import KnotCore // KNOT-HOOK
 
 final class HotkeyManager {
     private var togglePanelHotKey: HotKey?
@@ -11,8 +12,23 @@ final class HotkeyManager {
     var onToggleDictation: (() -> Void)?
     var onToggleAgentPanel: (() -> Void)?
 
-    func register() {
-        togglePanelHotKey = HotKey(key: .space, modifiers: .control)
+    // KNOT-HOOK: read primary shortcut preset and Agent mode toggle from settings
+    func register(
+        primaryPreset: HotkeyPreset = .controlOptionK,
+        enableAgentMode: Bool = false
+    ) {
+        unregister()
+
+        switch primaryPreset {
+        case .controlOptionK:
+            togglePanelHotKey = HotKey(key: .k, modifiers: [.control, .option])
+        case .controlSpace:
+            togglePanelHotKey = HotKey(key: .space, modifiers: .control)
+        case .optionSpace:
+            togglePanelHotKey = HotKey(key: .space, modifiers: .option)
+        case .commandShiftK:
+            togglePanelHotKey = HotKey(key: .k, modifiers: [.command, .shift])
+        }
         togglePanelHotKey?.keyDownHandler = { [weak self] in
             self?.onTogglePanel?()
         }
@@ -22,9 +38,11 @@ final class HotkeyManager {
             self?.onToggleDictation?()
         }
 
-        agentPanelHotKey = HotKey(key: .space, modifiers: [.control, .option])
-        agentPanelHotKey?.keyDownHandler = { [weak self] in
-            self?.onToggleAgentPanel?()
+        if enableAgentMode {
+            agentPanelHotKey = HotKey(key: .space, modifiers: [.control, .option])
+            agentPanelHotKey?.keyDownHandler = { [weak self] in
+                self?.onToggleAgentPanel?()
+            }
         }
     }
 

@@ -1,0 +1,452 @@
+import Foundation
+
+public struct SavedMemoryResult: Equatable, Sendable {
+    public let note: MemoryNote
+    public let fileURL: URL
+    /// Relative path under the memory root directory (e.g. `工作/2026-12-15-标题.md`).
+    public let relativePath: String
+
+    public init(note: MemoryNote, fileURL: URL, relativePath: String) {
+        self.note = note
+        self.fileURL = fileURL
+        self.relativePath = relativePath
+    }
+}
+
+public struct StoredMemoryEntry: Equatable, Sendable {
+    public let relativePath: String
+    public let categoryFolder: String
+    public let note: MemoryNote
+
+    public init(relativePath: String, categoryFolder: String, note: MemoryNote) {
+        self.relativePath = relativePath
+        self.categoryFolder = categoryFolder
+        self.note = note
+    }
+}
+
+/// Manages saving, naming, deduplicating, attachment import, and reading Markdown memories.
+public final class MemoryStore: @unchecked Sendable {
+    public let rootDirectory: URL
+    private let fileManager: FileManager
+    private let now: @Sendable () -> Date
+    public let timeZone: TimeZone
+    private let randomHex: @Sendable () -> String
+
+    public init(
+        rootDirectory: URL,
+        fileManager: FileManager = .default,
+        now: @escaping @Sendable () -> Date = { Date() },
+        timeZone: TimeZone = .current,
+        randomHex: @escaping @Sendable () -> String = MemoryStore.defaultRandomHex
+    ) {
+        self.rootDirectory = rootDirectory
+        self.fileManager = fileManager
+        self.now = now
+        self.timeZone = timeZone
+        self.randomHex = randomHex
+    }
+
+    public static func defaultRandomHex() -> String {
+        let value = UInt16.random(in: 0...UInt16.max)
+        return String(format: "%04x", value)
+    }
+
+    /// Generates an ID like `knot-20261215-142301-7f3a`.
+    public func generateID(date: Date? = nil) -> String {
+        let timestamp = date ?? now()
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: timestamp)
+        let suffix = randomHex().lowercased()
+        return "knot-\(stamp)-\(suffix)"
+    }
+
+    /// Strips forbidden path characters (`/\:*?"<>|` and newlines) and truncates to `maxLength` characters.
+    public static func sanitizeTitleForFilename(_ title: String, maxLength: Int = 40) -> String {
+        let forbidden: Set<Character> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\0"]
+        var filtered = ""
+        filtered.reserveCapacity(title.count)
+        for ch in title {
+            if ch == "\n" || ch == "\r" || ch == "\t" {
+                continue
+            }
+            if forbidden.contains(ch) {
+                continue
+            }
+            filtered.append(ch)
+        }
+
+        // Collapse multiple spaces into a single space.
+        let parts = filtered.split(whereSeparator: { $0 == " " })
+        var cleaned = parts.joined(separator: " ")
+
+        // Strip leading/trailing spaces and leading dots so we never create hidden files.
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if cleaned.count > maxLength {
+            cleaned = String(cleaned.prefix(maxLength))
+        }
+
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " .-"))
+        if cleaned.isEmpty {
+            return "untitled"
+        }
+        return cleaned
+    }
+
+    /// Resolves a collision-free file URL: `YYYY-MM-DD-标题.md`, appending `-2`, `-3`, ... on conflict.
+    public func resolveUniqueFileURL(
+        in categoryDirectory: URL,
+        datePrefix: String,
+        sanitizedTitle: String
+    ) -> URL {
+        let baseName = "\(datePrefix)-\(sanitizedTitle)"
+        let primary = categoryDirectory.appendingPathComponent("\(baseName).md", isDirectory: false)
+        if !fileManager.fileExists(atPath: primary.path) {
+            return primary
+        }
+
+        var counter = 2
+        while true {
+            let candidate = categoryDirectory.appendingPathComponent("\(baseName)-\(counter).md", isDirectory: false)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            counter += 1
+        }
+    }
+
+    /// Copies an attachment into `<root>/assets/YYYY-MM/` with collision-safe naming.
+    public func importAttachment(from sourceURL: URL, date: Date? = nil) throws -> AttachmentRef {
+        let timestamp = date ?? now()
+        let monthFormatter = DateFormatter()
+        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
+        monthFormatter.timeZone = timeZone
+        monthFormatter.dateFormat = "yyyy-MM"
+        let monthFolder = monthFormatter.string(from: timestamp)
+
+        let assetsDir = rootDirectory
+            .appendingPathComponent("assets", isDirectory: true)
+            .appendingPathComponent(monthFolder, isDirectory: true)
+        try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+
+        let originalName = sourceURL.lastPathComponent
+        let ext = sourceURL.pathExtension
+        let stemRaw = ext.isEmpty
+            ? originalName
+            : String(originalName.dropLast(ext.count + 1))
+        let safeStem = Self.sanitizeTitleForFilename(stemRaw, maxLength: 60)
+        let safeExt = Self.sanitizeExtension(ext)
+
+        var targetURL = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: nil)
+        var counter = 2
+        while fileManager.fileExists(atPath: targetURL.path) {
+            targetURL = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: counter)
+            counter += 1
+        }
+
+        try fileManager.copyItem(at: sourceURL, to: targetURL)
+        let relPath = "assets/\(monthFolder)/\(targetURL.lastPathComponent)"
+        return AttachmentRef(relativePath: relPath, originalFilename: originalName)
+    }
+
+    /// Deletes attachment files under `<root>/assets/` that are not referenced by any saved Markdown memory.
+    @discardableResult
+    public func deleteUnreferencedAttachments(_ attachments: [AttachmentRef]) throws -> [AttachmentRef] {
+        guard !attachments.isEmpty, fileManager.fileExists(atPath: rootDirectory.path) else {
+            return []
+        }
+
+        // Deduplicate by relativePath and keep only safe paths inside `assets/`.
+        var seenPaths: Set<String> = []
+        var safeCandidates: [AttachmentRef] = []
+        for ref in attachments {
+            let rel = ref.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rel.isEmpty,
+                  rel.hasPrefix("assets/"),
+                  !rel.contains(".."),
+                  !rel.hasPrefix("/"),
+                  !seenPaths.contains(rel) else {
+                continue
+            }
+            seenPaths.insert(rel)
+            safeCandidates.append(ref)
+        }
+        guard !safeCandidates.isEmpty else { return [] }
+
+        let savedMarkdownContents = try loadAllRawMarkdownContents()
+        let canonicalRoot = rootDirectory.standardizedFileURL.path
+        var deleted: [AttachmentRef] = []
+
+        for ref in safeCandidates {
+            let encoded = ref.relativePath.replacingOccurrences(of: " ", with: "%20")
+            let isReferenced = savedMarkdownContents.contains { content in
+                content.contains(ref.relativePath) || content.contains(encoded)
+            }
+            guard !isReferenced else { continue }
+
+            let targetURL = rootDirectory
+                .appendingPathComponent(ref.relativePath, isDirectory: false)
+                .standardizedFileURL
+            guard targetURL.path.hasPrefix(canonicalRoot + "/assets/") else {
+                continue
+            }
+            if fileManager.fileExists(atPath: targetURL.path) {
+                try fileManager.removeItem(at: targetURL)
+                deleted.append(ref)
+            }
+        }
+
+        return deleted
+    }
+
+    /// Saves a `MemoryDraft` as a Markdown file with YAML frontmatter under `<root>/<category>/`.
+    public func save(
+        draft: MemoryDraft,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans
+    ) throws -> SavedMemoryResult {
+        let timestamp = now()
+        let resolvedCategory = taxonomy.resolveCategory(draft.category)
+        let categoryDir = rootDirectory.appendingPathComponent(resolvedCategory, isDirectory: true)
+        try fileManager.createDirectory(at: categoryDir, withIntermediateDirectories: true)
+
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.timeZone = timeZone
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+        let datePrefix = dateFormatter.string(from: timestamp)
+
+        let effectiveTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? L10n.untitledNote.text(language)
+            : draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedTitle = Self.sanitizeTitleForFilename(effectiveTitle)
+        let fileURL = resolveUniqueFileURL(
+            in: categoryDir,
+            datePrefix: datePrefix,
+            sanitizedTitle: sanitizedTitle
+        )
+
+        let renderedBody = renderBody(for: draft, language: language)
+        let effectiveModel: String? = (draft.status == .raw) ? nil : draft.model
+
+        let note = MemoryNote(
+            id: generateID(date: timestamp),
+            title: effectiveTitle,
+            category: resolvedCategory,
+            tags: normalizeTags(draft.tags),
+            summary: draft.summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            created: timestamp,
+            updated: timestamp,
+            status: draft.status,
+            model: effectiveModel,
+            source: "knot",
+            body: renderedBody
+        )
+
+        var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
+        if !markdown.hasSuffix("\n") {
+            markdown += "\n" // POSIX text files end with a newline; some tools drop the last line otherwise
+        }
+        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let relativePath = "\(resolvedCategory)/\(fileURL.lastPathComponent)"
+        return SavedMemoryResult(note: note, fileURL: fileURL, relativePath: relativePath)
+    }
+
+    /// Scans all category subdirectories under `rootDirectory` and decodes `.md` files.
+    public func loadAllMemories() throws -> [StoredMemoryEntry] {
+        guard fileManager.fileExists(atPath: rootDirectory.path) else {
+            return []
+        }
+
+        let topLevel = try fileManager.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        var entries: [StoredMemoryEntry] = []
+
+        for dirURL in topLevel.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let folderName = dirURL.lastPathComponent
+            if folderName.hasPrefix(".") || folderName.lowercased() == "assets" {
+                continue
+            }
+            let values = try? dirURL.resourceValues(forKeys: [.isDirectoryKey])
+            guard values?.isDirectory == true else { continue }
+
+            let files = (try? fileManager.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+
+            for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard fileURL.pathExtension.lowercased() == "md" else { continue }
+                guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+
+                let fallbackDate = (try? fileURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                    ?? Date(timeIntervalSince1970: 0)
+                var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+                if note.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    note.category = folderName
+                }
+                if note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    note.title = fileURL.deletingPathExtension().lastPathComponent
+                }
+                let relPath = "\(folderName)/\(fileURL.lastPathComponent)"
+                entries.append(StoredMemoryEntry(
+                    relativePath: relPath,
+                    categoryFolder: folderName,
+                    note: note
+                ))
+            }
+        }
+
+        return entries
+    }
+
+    /// Returns up to `limit` most frequently used tags across existing memories.
+    public func topTags(limit: Int = 30) throws -> [String] {
+        guard limit > 0 else { return [] }
+        let entries = try loadAllMemories()
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            for tag in entry.note.tags {
+                let cleaned = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                counts[cleaned, default: 0] += 1
+            }
+        }
+        return counts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value {
+                    return lhs.value > rhs.value
+                }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    // MARK: - Private Helpers
+
+    private func loadAllRawMarkdownContents() throws -> [String] {
+        guard fileManager.fileExists(atPath: rootDirectory.path) else {
+            return []
+        }
+
+        let topLevel = try fileManager.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        var contents: [String] = []
+        for dirURL in topLevel {
+            let folderName = dirURL.lastPathComponent
+            if folderName.hasPrefix(".") || folderName.lowercased() == "assets" {
+                continue
+            }
+            let values = try? dirURL.resourceValues(forKeys: [.isDirectoryKey])
+            guard values?.isDirectory == true else { continue }
+
+            let files = (try? fileManager.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+
+            for fileURL in files where fileURL.pathExtension.lowercased() == "md" {
+                if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
+                    contents.append(text)
+                }
+            }
+        }
+        return contents
+    }
+
+    private func renderBody(for draft: MemoryDraft, language: ResolvedLanguage) -> String {
+        var sections: [String] = []
+
+        let mainBody = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mainBody.isEmpty {
+            sections.append(mainBody)
+        }
+
+        if !draft.attachments.isEmpty {
+            let links = draft.attachments.map { ref -> String in
+                let encodedPath = ref.relativePath.replacingOccurrences(of: " ", with: "%20")
+                if ref.isImage {
+                    return "![\(ref.originalFilename)](../\(encodedPath))"
+                }
+                return "[\(ref.originalFilename)](../\(encodedPath))"
+            }
+            sections.append(links.joined(separator: "\n"))
+        }
+
+        if draft.status == .organized {
+            let trimmedRaw = draft.rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRaw.isEmpty || !draft.qaHistory.isEmpty {
+                var rawBlock: [String] = ["## \(L10n.noteRawRecordHeading.text(language))"]
+                if !trimmedRaw.isEmpty {
+                    let quoted = trimmedRaw
+                        .replacingOccurrences(of: "\r\n", with: "\n")
+                        .components(separatedBy: "\n")
+                        .map { "> \($0)" }
+                        .joined(separator: "\n")
+                    rawBlock.append(quoted)
+                }
+                if !draft.qaHistory.isEmpty {
+                    let qPrefix = L10n.noteQuestionPrefix.text(language)
+                    let aPrefix = L10n.noteAnswerPrefix.text(language)
+                    let qaLines = draft.qaHistory.map { turn in
+                        "- \(qPrefix)\(turn.question)\n  \(aPrefix)\(turn.answer)"
+                    }.joined(separator: "\n")
+                    rawBlock.append(qaLines)
+                }
+                sections.append(rawBlock.joined(separator: "\n\n"))
+            }
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func normalizeTags(_ tags: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in tags {
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleaned.hasPrefix("#") {
+                cleaned.removeFirst()
+            }
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let key = cleaned.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                result.append(cleaned)
+            }
+        }
+        return result
+    }
+
+    private static func sanitizeExtension(_ ext: String) -> String {
+        let allowed = ext.filter { $0.isLetter || $0.isNumber }
+        return allowed.lowercased()
+    }
+
+    private func makeAttachmentURL(in dir: URL, stem: String, ext: String, suffix: Int?) -> URL {
+        let nameStem = suffix.map { "\(stem)-\($0)" } ?? stem
+        let filename = ext.isEmpty ? nameStem : "\(nameStem).\(ext)"
+        return dir.appendingPathComponent(filename, isDirectory: false)
+    }
+}

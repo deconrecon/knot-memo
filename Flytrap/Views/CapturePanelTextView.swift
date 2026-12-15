@@ -44,8 +44,8 @@ struct CapturePanelTextView: NSViewRepresentable {
         let textView = EditableTextView()
         textView.delegate = context.coordinator
         textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        textView.textColor = NSColor.white.withAlphaComponent(0.9)
-        textView.insertionPointColor = .white
+        textView.textColor = .textColor // KNOT-HOOK
+        textView.insertionPointColor = .labelColor // KNOT-HOOK
         textView.backgroundColor = .clear
         textView.drawsBackground = false
         textView.isRichText = false

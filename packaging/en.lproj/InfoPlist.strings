@@ -1,0 +1,7 @@
+"CFBundleName" = "Knot";
+"CFBundleDisplayName" = "Knot";
+"NSMicrophoneUsageDescription" = "Knot needs microphone access to transcribe your voice notes.";
+"NSSpeechRecognitionUsageDescription" = "Knot uses speech recognition to transcribe your dictated memories.";
+"NSCalendarsFullAccessUsageDescription" = "Knot needs Calendar access when Legacy Agent mode is enabled to add calendar events.";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "Knot needs Calendar write access when Legacy Agent mode is enabled to create events.";
+"NSRemindersFullAccessUsageDescription" = "Knot needs Reminders access when Legacy Agent mode is enabled to add reminders.";

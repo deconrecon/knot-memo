@@ -1,12 +1,22 @@
 import SwiftUI
+import KnotCore // KNOT-HOOK
+import Combine // KNOT-HOOK
 
+// KNOT-HOOK: plain AppKit entry point instead of a SwiftUI `App` with an empty `Settings` scene.
+// On recent macOS that empty scene opens a blank "Settings" window whenever the app becomes a
+// regular app (which `showPanel()` does for dictation), covering the capture panel.
 @main
-struct FlytrapApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+enum FlytrapMain {
+    @MainActor private static var delegate: AppDelegate?
 
-    var body: some Scene {
-        // Settings window is managed manually via AppDelegate
-        Settings { EmptyView() }
+    static func main() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = AppDelegate()
+            Self.delegate = delegate // NSApplication.delegate is weak
+            app.delegate = delegate
+            app.run()
+        }
     }
 }
 
@@ -16,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: KeyablePanel!
     private var settingsWindow: NSWindow?
     let appState = AppState()
+    private let knotSettings = KnotSettingsStore.shared // KNOT-HOOK
+    private var appearanceObserver: AnyCancellable? // KNOT-HOOK
     private let hotkeyManager = HotkeyManager()
     private let transcriptionService = MacOSDictationService()
     private let escapeMonitor = EscapeKeyMonitor()
@@ -27,50 +39,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppSettings.migrateLegacyDefaultsIfNeeded()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            let icon = NSImage(named: "MenubarIcon")
-                ?? NSImage(systemSymbolName: "cpu", accessibilityDescription: "Flytrap")
+            // KNOT-HOOK: use SF Symbol "link" placeholder and localized accessibility description
+            let icon = NSImage(
+                systemSymbolName: "link",
+                accessibilityDescription: knotSettings.t(.appName)
+            )
             icon?.isTemplate = true
-            icon?.accessibilityDescription = "Flytrap"
+            icon?.accessibilityDescription = knotSettings.t(.appName)
             button.image = icon
             button.action = #selector(togglePanel)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        // KNOT-HOOK: mount KnotPanelView (420pt wide) as panel root
         let hostingController = NSHostingController(
-            rootView: CapturePanel(appState: appState, onToggleDictation: { [weak self] in
-                self?.toggleDictation()
-            })
+            rootView: KnotPanelView(
+                appState: appState,
+                controller: appState.knotController,
+                settings: knotSettings,
+                onToggleDictation: { [weak self] in
+                    self?.toggleDictation()
+                },
+                onOpenSettings: { [weak self] in
+                    self?.openSettings()
+                }
+            )
         )
 
         panel = KeyablePanel(
-            contentRect: NSRect(x: 0, y: 0, width: 300, height: 80),
-            styleMask: [.resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+            // KNOT-HOOK: non-activating panel, like Spotlight-style launchers. On recent macOS a click on
+            // a menu bar item no longer lets the app activate, and a regular panel then stays hidden
+            // (hidesOnDeactivate) — this one shows and takes typing without activating the app.
+            styleMask: [.resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: true
         )
+        panel.hidesOnDeactivate = false // KNOT-HOOK
         panel.isOpaque = false
-        panel.backgroundColor = NSColor(red: 0.06, green: 0.04, blue: 0.1, alpha: 1)
+        panel.backgroundColor = .windowBackgroundColor // KNOT-HOOK: light panel appearance
         panel.hasShadow = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isMovableByWindowBackground = true
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = false
-        panel.appearance = NSAppearance(named: .darkAqua)
-        panel.minSize = NSSize(width: 280, height: 100)
-        panel.maxSize = NSSize(width: 600, height: 800)
+        // KNOT-HOOK: panel and settings follow the Appearance setting (system / light / dark)
+        appearanceObserver = knotSettings.$config
+            .map(\.appearance)
+            .removeDuplicates()
+            .sink { appearance in
+                switch appearance {
+                case .system: NSApp.appearance = nil
+                case .light: NSApp.appearance = NSAppearance(named: .aqua)
+                case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+                }
+            }
+        panel.minSize = NSSize(width: 420, height: 110)
+        panel.maxSize = NSSize(width: 420, height: 760)
         panel.contentViewController = hostingController
-        panel.setFrameAutosaveName("FlytrapPanel")
+        panel.setFrameAutosaveName("KnotPanel")
 
         // Round the entire window frame
         if let frameView = panel.contentView?.superview {
             frameView.wantsLayer = true
-            frameView.layer?.cornerRadius = 40
+            frameView.layer?.cornerRadius = 24
             frameView.layer?.cornerCurve = .continuous
             frameView.layer?.masksToBounds = true
         }
 
         transcriptionService.delegate = self
+        // KNOT-HOOK: bind dictation language, settings hooks, and first-launch setup
+        transcriptionService.localeIdentifierProvider = { [weak self] in
+            self?.knotSettings.effectiveTranscriptionLocaleIdentifier ?? "zh-CN"
+        }
+        appState.knotController.onOpenSettings = { [weak self] in
+            self?.openSettings()
+        }
+        knotSettings.onLanguageChanged = { [weak self] _ in
+            guard let self else { return }
+            self.statusItem.button?.image?.accessibilityDescription = self.knotSettings.t(.appName)
+            self.settingsWindow?.title = self.knotSettings.t(.settingsTitle)
+        }
+        knotSettings.onHotkeySettingsChanged = { [weak self] in
+            guard let self else { return }
+            self.hotkeyManager.register(
+                primaryPreset: self.knotSettings.config.primaryHotkey,
+                enableAgentMode: self.knotSettings.config.enableLegacyAgentMode
+            )
+            if self.knotSettings.config.enableLegacyAgentMode {
+                AgentDispatchService.requestNotificationPermissionIfBundled()
+            }
+            if !self.knotSettings.config.enableLegacyAgentMode && self.appState.captureMode == .agent {
+                self.appState.captureMode = .vault
+            }
+        }
         appState.onDismiss = { [weak self] in
             self?.hidePanel()
         }
@@ -100,8 +163,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkeyManager.onToggleAgentPanel = { [weak self] in
             self?.togglePanelInMode(.agent)
         }
-        hotkeyManager.register()
-        AgentDispatchService.requestNotificationPermissionIfBundled()
+        // KNOT-HOOK: register configured primary shortcut and guard Agent shortcut
+        hotkeyManager.register(
+            primaryPreset: knotSettings.config.primaryHotkey,
+            enableAgentMode: knotSettings.config.enableLegacyAgentMode
+        )
+        // KNOT-HOOK: notifications are only used by the legacy Agent mode; don't ask for them otherwise
+        if knotSettings.config.enableLegacyAgentMode {
+            AgentDispatchService.requestNotificationPermissionIfBundled()
+        }
+
+        // KNOT-HOOK: open settings on first launch when root directory or API base URL is unset;
+        // otherwise show the panel when the user opened the app by hand (not as a login item),
+        // so a manual launch gives visible feedback instead of only a menu bar icon.
+        let launchedAsLoginItem = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if knotSettings.needsInitialSetup {
+            DispatchQueue.main.async { [weak self] in
+                self?.openSettings()
+            }
+        } else if !launchedAsLoginItem {
+            DispatchQueue.main.async { [weak self] in
+                self?.showPanel()
+            }
+        }
 
         escapeMonitor.onTap = { [weak self] in
             self?.hidePanel()
@@ -162,9 +247,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return event
             }
 
-            // Find the NSTextView directly — don't rely on firstResponder
-            guard let contentView = self.panel.contentView,
-                  let textView = self.findTextView(in: contentView) else {
+            // KNOT-HOOK: route Cmd+K (skip grilling) and Cmd+R (regenerate preview) to Knot
+            if mods == .command {
+                if chars == "k", case .grilling = self.appState.knotController.state {
+                    self.appState.knotController.handleCommandK()
+                    return nil
+                }
+                if chars == "r", case .preview = self.appState.knotController.state {
+                    self.appState.knotController.handleCommandR()
+                    return nil
+                }
+            }
+
+            // KNOT-HOOK: prefer panel.firstResponder (NSTextView / field editor) so multi-field preview edits the active field
+            let targetTextView: NSTextView? = (self.panel.firstResponder as? NSTextView)
+                ?? self.panel.contentView.flatMap { self.findTextView(in: $0) }
+            guard let textView = targetTextView else {
                 return event
             }
 
@@ -183,6 +281,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             default: return event
             }
         }
+    }
+
+    // KNOT-HOOK: opening the app again (Finder, Spotlight, `open`) while it runs shows the panel;
+    // a menu bar app otherwise gives no way back in when its icon is hidden or hard to find.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !isPanelVisible {
+            showPanel()
+        }
+        return false
     }
 
     @objc private func togglePanel() {
@@ -205,33 +312,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func togglePanelInMode(_ mode: CaptureMode) {
+        // KNOT-HOOK: disallow Agent mode when disabled in Knot settings
+        let effectiveMode: CaptureMode = (mode == .agent && !knotSettings.config.enableLegacyAgentMode) ? .vault : mode
         if isPanelVisible {
-            if appState.captureMode != mode {
-                appState.captureMode = mode
+            if appState.captureMode != effectiveMode {
+                appState.captureMode = effectiveMode
                 appState.resetIdle(showHint: appState.hasContent)
             } else {
                 hidePanel()
             }
         } else {
-            appState.captureMode = mode
+            appState.captureMode = effectiveMode
             showPanel()
         }
     }
 
     private func showPanel() {
-        if !panel.setFrameUsingName("FlytrapPanel") {
+        // KNOT-HOOK: match KnotPanel frame autosave name and 420pt default width
+        if !panel.setFrameUsingName("KnotPanel") {
             guard let button = statusItem.button,
                   let buttonWindow = button.window else { return }
             let buttonRect = button.convert(button.bounds, to: nil)
             let screenRect = buttonWindow.convertToScreen(buttonRect)
-            let panelWidth: CGFloat = 340
+            let panelWidth: CGFloat = 420
             let panelX = screenRect.midX - panelWidth / 2
             let panelY = screenRect.minY - 4
             panel.setFrameTopLeftPoint(NSPoint(x: panelX, y: panelY))
         }
 
-        // Activate the app so macOS dictation (Fn key) targets this window
-        NSApp.setActivationPolicy(.regular)
+        // Activate the app so macOS dictation (Fn key) targets this window.
+        // KNOT-HOOK: no switch to `.regular` here — it put a blank icon in the Dock on every open,
+        // and the non-activating panel no longer needs the app to be active to show or take typing.
         NSApp.activate(ignoringOtherApps: true)
 
         panel.alphaValue = 0
@@ -252,6 +363,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ctx.duration = 0.2
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
             panel.animator().alphaValue = 1
+        }
+
+        // KNOT-HOOK: developer snapshot of the shown panel (only when KNOT_DEBUG_SNAPSHOT_DIR is set)
+        if KnotDebugSnapshot.directory != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                KnotDebugSnapshot.captureVisibleWindows(label: "panel")
+            }
         }
     }
 
@@ -303,31 +421,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showContextMenu() {
+        // KNOT-HOOK: Knot localized context menu (legacy Agent item only when enabled)
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "New Reminder / Calendar (⌃⌥Space)", action: #selector(openAgentPanelFromMenu), keyEquivalent: ""))
+        if knotSettings.config.enableLegacyAgentMode {
+            menu.addItem(NSMenuItem(title: knotSettings.t(.menuAgentCapture), action: #selector(openAgentPanelFromMenu), keyEquivalent: ""))
+            menu.addItem(.separator())
+        }
+        menu.addItem(NSMenuItem(title: knotSettings.t(.menuSettings), action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: knotSettings.t(.menuOpenFolder), action: #selector(openMemoryFolder), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: knotSettings.t(.menuRebuildIndex), action: #selector(rebuildMemoryIndex), keyEquivalent: ""))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Flytrap", action: #selector(quit), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: knotSettings.t(.menuQuit), action: #selector(quit), keyEquivalent: "q"))
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
     }
 
+    // KNOT-HOOK: context menu actions for opening memory folder and rebuilding index
+    @objc private func openMemoryFolder() {
+        appState.knotController.openRootFolderInFinder()
+    }
+
+    @objc private func rebuildMemoryIndex() {
+        appState.knotController.rebuildIndexWithToast()
+        if !isPanelVisible {
+            showPanel()
+        }
+    }
+
     @objc private func openSettings() {
         if let settingsWindow = settingsWindow {
+            settingsWindow.title = knotSettings.t(.settingsTitle) // KNOT-HOOK
             settingsWindow.makeKeyAndOrderFront(nil)
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
+        // KNOT-HOOK: mount KnotSettingsView with localized window title
         let window = NSWindow(
-            contentViewController: NSHostingController(rootView: SettingsView())
+            contentViewController: NSHostingController(
+                rootView: KnotSettingsView(
+                    settings: knotSettings,
+                    controller: appState.knotController
+                )
+            )
         )
-        window.title = "Flytrap Settings"
-        window.styleMask = [.titled, .closable]
-        window.setContentSize(NSSize(width: 440, height: 470))
+        window.title = knotSettings.t(.settingsTitle)
+        window.styleMask = [.titled, .closable, .resizable]
+        window.setContentSize(NSSize(width: 540, height: 620))
         window.center()
         window.delegate = self
         settingsWindow = window

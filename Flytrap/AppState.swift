@@ -20,6 +20,9 @@ final class AppState: ObservableObject {
     /// If the user submits while dictation is still finalizing, defer until final transcript arrives.
     private var pendingSubmitAfterDictation: CaptureMode?
     private var pendingDictationFlushTimer: Timer?
+    // KNOT-HOOK: Knot flow controller and deferred secondary-submit flag
+    let knotController = KnotFlowController(settingsStore: .shared)
+    private var pendingKnotSecondarySubmit = false
     @Published var isDragOver = false
     @Published var toastMessage: String?
     @Published var toastIsError = false
@@ -44,7 +47,8 @@ final class AppState: ObservableObject {
     private var toastTimer: Timer?
 
     private let appSupportDir: String = {
-        let dir = NSHomeDirectory() + "/Library/Application Support/Flytrap"
+        // KNOT-HOOK: store app support data under Knot
+        let dir = NSHomeDirectory() + "/Library/Application Support/Knot"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -57,6 +61,10 @@ final class AppState: ObservableObject {
         loadPersistedSession()
         recoverInterruptedAgentRuns()
         restoreNextFailedDraftIfEmpty()
+        // KNOT-HOOK: keep session text in sync when Knot resets or discards
+        knotController.onSyncTextToAppState = { [weak self] text in
+            self?.syncTextFromKnot(text)
+        }
     }
 
     var hasContent: Bool { !currentSession.isEmpty }
@@ -128,11 +136,18 @@ final class AppState: ObservableObject {
         pendingDictationFlushTimer = nil
         if let pendingMode = pendingSubmitAfterDictation {
             pendingSubmitAfterDictation = nil
+            // KNOT-HOOK: dispatch deferred Knot primary/secondary submit after dictation finishes
+            let isSecondary = pendingKnotSecondarySubmit
+            pendingKnotSecondarySubmit = false
             switch pendingMode {
             case .agent:
                 performSendToAgent()
             case .vault:
-                save()
+                if isSecondary {
+                    knotController.handleSecondarySubmit()
+                } else {
+                    knotController.handlePrimarySubmit()
+                }
             }
             return
         }
@@ -173,11 +188,26 @@ final class AppState: ObservableObject {
     func updateTranscription(_ transcribedText: String) {
         guard isDictating || pendingSubmitAfterDictation != nil else { return }
         let prefix = textBeforeDictation ?? ""
-        if prefix.isEmpty {
-            updateText(transcribedText)
-        } else {
-            updateText(prefix + "\n" + transcribedText)
+        let combined = prefix.isEmpty ? transcribedText : (prefix + "\n" + transcribedText)
+        updateText(combined)
+        // KNOT-HOOK: immediately mirror dictation output into Knot composing state
+        knotController.syncDictatedText(combined)
+    }
+
+    // KNOT-HOOK: update session text from Knot without re-triggering idle timers
+    private func syncTextFromKnot(_ text: String) {
+        var items = currentSession.items.filter {
+            if case .text = $0 { return false }
+            return true
         }
+        if !text.isEmpty {
+            items.insert(.text(text), at: 0)
+        }
+        currentSession = CaptureSession()
+        for item in items {
+            currentSession.addItem(item)
+        }
+        persistSession()
     }
 
     private func currentTextContent() -> String {
@@ -217,21 +247,38 @@ final class AppState: ObservableObject {
         resetIdle(showHint: hasContent)
     }
 
+    // KNOT-HOOK: delegate primary/secondary submits to KnotFlowController while preserving dictation flush
     func submitPrimary() {
-        switch captureMode {
-        case .vault:
-            save()
-        case .agent:
+        if captureMode == .agent && KnotSettingsStore.shared.config.enableLegacyAgentMode {
             sendToAgent()
+            return
         }
+        submitKnot(isSecondary: false)
     }
 
     func submitSecondary() {
-        switch captureMode {
-        case .vault:
-            sendToAgent()
-        case .agent:
-            save()
+        submitKnot(isSecondary: true)
+    }
+
+    private func submitKnot(isSecondary: Bool) {
+        if isDictating {
+            pendingSubmitAfterDictation = .vault
+            pendingKnotSecondarySubmit = isSecondary
+            isFinalizingDictation = true
+            onStopDictation?()
+            pendingDictationFlushTimer?.invalidate()
+            pendingDictationFlushTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self = self, self.pendingSubmitAfterDictation == .vault else { return }
+                    self.stopDictation()
+                }
+            }
+            return
+        }
+        if isSecondary {
+            knotController.handleSecondarySubmit()
+        } else {
+            knotController.handlePrimarySubmit()
         }
     }
 
@@ -361,6 +408,7 @@ final class AppState: ObservableObject {
 
     func discardSession() {
         pendingSubmitAfterDictation = nil
+        pendingKnotSecondarySubmit = false // KNOT-HOOK
         pendingDictationFlushTimer?.invalidate()
         pendingDictationFlushTimer = nil
         isDictating = false
@@ -369,6 +417,7 @@ final class AppState: ObservableObject {
         clearSession()
         deletePersistence()
         restoreNextFailedDraftIfEmpty()
+        knotController.handleDiscard() // KNOT-HOOK
     }
 
     private func showToast(_ message: String, isError: Bool) {

@@ -27,7 +27,9 @@ The interface is available in Simplified Chinese and English (the screenshots sh
 - **Capture**: starts as one line and grows as you type. `⌘↩` is **AI Organize**; `⌘⇧↩` is **Just Save**, which keeps your raw text without AI. Drop or paste images and files.
 - **Follow-up questions**: when information is missing, the AI asks a few questions first (up to 3 rounds, configurable). Press Return for the next question, or `⌘↩` to organize with what you have.
 - **Preview**: shows the file name and category first. Click the title or body to edit, `⌘L` to change the category, `⌘T` to add a tag, Return to save.
-- **Find**: `⌘F` opens search; the panel widens into a list on the left and the full note on the right. If nothing matches, Return turns your query into a new memory.
+- **Find**: `⌘F` opens search; the panel widens into a list on the left and the full note on the right. If nothing matches, Return turns your query into a new memory. `⌘E` edits the title and body in place; right-click to move a memory to the Trash.
+- **To-dos**: any `- [ ]` in a note is a to-do, no separate category needed. The **☐ To-Dos** filter in Find gathers unfinished items from every category, sorted by due date (`📅 2026-12-23`); click a checkbox in the preview to tick it off, in the same format as the Obsidian Tasks plugin.
+- **Pin**: the panel hides when you click elsewhere; click the pin at the bottom right to keep it on screen.
 - **Background organizing**: press `esc` while the AI is working to hide the panel. When it finishes, a dot appears on the menu-bar icon until you confirm.
 - **Three looks**: Paper (素笺), Ruler (绳尺) and Clear (澄明), each in light and dark; the Settings window follows the theme.
 - **Agent-friendly**: the memory folder keeps an `INDEX.md` and an `AGENTS.md` up to date, and the bundled `knot-mcp` server lets Claude Code and other MCP clients search, read and add memories.
@@ -85,6 +87,8 @@ If the folder is inside Documents or Desktop, macOS asks for folder access the f
 | Preview | `↩` / `⌘L` / `⌘T` | Save / change category / add tag |
 | Find | `↑↓` / `↩` | Select / open in the default app |
 | Find | `⌘C` / `⌘⇧C` | Copy body / copy file path |
+| Find | `⌘E` | Edit the selected memory |
+| Editing | `⌘S` / `esc` | Save / cancel (press `esc` twice to discard changes) |
 | Find | `⌘1` | Back to Capture |
 | Panel | `esc` | Hide (organizing continues in the background); hold to discard the draft |
 

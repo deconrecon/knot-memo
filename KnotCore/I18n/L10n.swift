@@ -317,10 +317,30 @@ public enum L10n: String, CaseIterable, Sendable {
     case findLoadFailed = "读取记忆失败：%@"
 
     // Find mode deletion (C4)
-    case findDeleteConfirmHint = "再按一次 ⌘⌫ 移到废纸篓"
     case findDeletedToast = "已移到废纸篓"
     case findDeletedIndexFailedToast = "已移到废纸篓，但索引更新失败"
     case findDeleteFailed = "删除失败：%@"
+
+    // Todos, editing, context menu, and pin (C6)
+    case findCategoryTodos = "待办"
+    case findTodoCount = "%d 条待办"
+    case findEmptyTodosMessage = "目前没有未完成的待办"
+    case findTodoRowCount = "%d 项待办"
+    case findTodoRowDueFuture = "%d 项待办 · %@ 到期"
+    case findTodoRowOverdue = "已过期 · %@"
+    case findTodoRowDueToday = "今天到期"
+    case findTodoRowAllDone = "全部完成"
+    case findActionEdit = "编辑"
+    case findActionMoveToTrashEllipsis = "移到废纸篓…"
+    case findActionMoveToTrash = "移到废纸篓"
+    case findDeleteConfirmPrompt = "把「%@」移到废纸篓？"
+    case findEditDiscardConfirmHint = "再按一次 Esc 放弃修改"
+    case findEditSavedToast = "已保存"
+    case findEditSavedIndexFailedToast = "已保存，但索引更新失败"
+    case findChangedOnDiskReloaded = "文件已在别处修改，已重新载入"
+    case findEditChangedOnDiskError = "文件已在别处修改，未保存。请先复制你的修改，再重新打开"
+    case panelPinHelp = "置顶：点别处不收起"
+    case panelUnpinHelp = "取消置顶"
 
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
@@ -578,10 +598,29 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findCopiedPath: return "Copied path"
         case .findLoadFailed: return "Failed to load memories: %@"
 
-        case .findDeleteConfirmHint: return "Press ⌘⌫ again to move to Trash"
         case .findDeletedToast: return "Moved to Trash"
         case .findDeletedIndexFailedToast: return "Moved to Trash, but failed to update index"
         case .findDeleteFailed: return "Delete failed: %@"
+
+        case .findCategoryTodos: return "To-Dos"
+        case .findTodoCount: return "%d to-dos"
+        case .findEmptyTodosMessage: return "No open to-dos"
+        case .findTodoRowCount: return "%d open"
+        case .findTodoRowDueFuture: return "%d open · due %@"
+        case .findTodoRowOverdue: return "Overdue · %@"
+        case .findTodoRowDueToday: return "Due today"
+        case .findTodoRowAllDone: return "All done"
+        case .findActionEdit: return "Edit"
+        case .findActionMoveToTrashEllipsis: return "Move to Trash..."
+        case .findActionMoveToTrash: return "Move to Trash"
+        case .findDeleteConfirmPrompt: return "Move “%@” to Trash?"
+        case .findEditDiscardConfirmHint: return "Press Esc again to discard changes"
+        case .findEditSavedToast: return "Saved"
+        case .findEditSavedIndexFailedToast: return "Saved, but failed to update index"
+        case .findChangedOnDiskReloaded: return "File changed elsewhere, reloaded"
+        case .findEditChangedOnDiskError: return "File changed elsewhere and was not saved. Copy your changes and reopen"
+        case .panelPinHelp: return "Pin: stay open when clicking outside"
+        case .panelUnpinHelp: return "Unpin"
         }
     }
 

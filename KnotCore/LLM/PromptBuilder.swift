@@ -101,6 +101,8 @@ public enum PromptBuilder {
         4. 严格分类：category 只能从下方「现有类目」中精确选择一个；如果都不合适，category 选「\(context.taxonomy.inboxName)」，并在 suggested_new_category 中填写建议的新类目名（合适则填 null）。
         5. 标签复用：优先从下方「高频标签」中复用合适标签，也可按需补充新标签。
         6. 语言与格式：输出语言跟随用户输入语言；只输出一个合法 JSON 对象，不要输出任何额外说明或 Markdown 代码围栏。
+        7. 待办复选框（Tasks）：只有用户明确打算去做的动作，才写成 `- [ ] ` 复选框；能确定具体日期时，在行尾加 ` 📅 YYYY-MM-DD`（"明天""下周三"这类相对说法按上面的"当前时间"换算成具体日期）；想法、以后可能、建议、灵感，都不写成复选框。
+           (English rule: Only format concrete actions the user explicitly intends to do as `- [ ] ` checkboxes; append ` 📅 YYYY-MM-DD` at the end of the line when a specific date is known, resolving relative dates such as "tomorrow" or "next Wednesday" from the current time above; never use checkboxes for ideas, maybes, suggestions, or inspirations.)
 
         \(forceDraftRule)
 

@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let escapeMonitor = EscapeKeyMonitor()
     private var editKeyMonitor: Any?
     private var outsideClickMonitor: Any? // KNOT-HOOK
+    private var localOutsideClickMonitor: Any? // KNOT-HOOK
     private var appActivateObserver: NSObjectProtocol? // KNOT-HOOK
     private var outsideLeftMouseDownLocation: NSPoint? // KNOT-HOOK
     private var outsideLeftMouseDownHadIME: Bool = false // KNOT-HOOK
@@ -149,9 +150,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appState.knotController.onOpenSettings = { [weak self] in
             self?.openSettings()
         }
-        // KNOT-HOOK: refocus composing text view when leaving Find mode
+        // KNOT-HOOK: clear panel undo history and refocus composing text view when leaving Find mode
         appState.knotFindController.onDidLeave = { [weak self] moveCursorToEnd in
+            self?.clearPanelUndoHistory()
             self?.focusComposingTextView(moveCursorToEnd: moveCursorToEnd)
+        }
+        // KNOT-HOOK: clear panel undo history on save/cancel/discard so title field-editor actions cannot outlive the editor
+        appState.knotFindController.onDidEndEditing = { [weak self] in
+            self?.clearPanelUndoHistory()
         }
         knotSettings.onLanguageChanged = { [weak self] _ in
             guard let self else { return }
@@ -230,7 +236,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         escapeMonitor.onTap = { [weak self] in
-            self?.hidePanel()
+            guard let self else { return }
+            // KNOT-HOOK: in Find mode, Esc handles editing cancel or delete confirmation without hiding the panel
+            if self.isPanelVisible, self.appState.knotFindController.isActive {
+                if self.appState.knotFindController.isEditing {
+                    self.appState.knotFindController.handleEditEscape()
+                    return
+                }
+                if self.appState.knotFindController.pendingDeletePath != nil {
+                    self.appState.knotFindController.cancelPendingDelete()
+                    return
+                }
+            }
+            self.hidePanel()
         }
         escapeMonitor.onHold = { [weak self] in
             guard let self = self else { return }
@@ -331,21 +349,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // KNOT-HOOK: developer aid — open Settings and capture every tab
+        // KNOT-HOOK: developer aid — open Settings and capture every tab (mid-animation and settled)
         // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_OPEN_SETTINGS=1 are set)
         if KnotDebugSnapshot.directory != nil,
            ProcessInfo.processInfo.environment["KNOT_DEBUG_OPEN_SETTINGS"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self else { return }
                 self.openSettings(tab: .general)
-                for (index, tab) in KnotSettingsTab.allCases.enumerated() {
+                // KNOT-HOOK (debug): KNOT_DEBUG_SETTINGS_ORDER=reverse walks the tabs right to left
+                let debugTabs = ProcessInfo.processInfo.environment["KNOT_DEBUG_SETTINGS_ORDER"] == "reverse"
+                    ? Array(KnotSettingsTab.allCases.reversed())
+                    : Array(KnotSettingsTab.allCases)
+                for (index, tab) in debugTabs.enumerated() {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 * Double(index + 1)) {
                         self.settingsWindowState?.selectedTab = tab
+                        // KNOT-HOOK (debug): KNOT_DEBUG_SETTINGS_BURST=1 captures the first frames after the switch
+                        if ProcessInfo.processInfo.environment["KNOT_DEBUG_SETTINGS_BURST"] == "1" {
+                            for (i, delay) in [0.0, 0.016, 0.033, 0.05, 0.1, 0.15, 0.25].enumerated() {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                                    KnotDebugSnapshot.captureVisibleWindows(label: "settings-\(tab.rawValue)-b\(i)")
+                                }
+                            }
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            KnotDebugSnapshot.captureVisibleWindows(label: "settings-\(tab.rawValue)-mid")
+                        }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                             KnotDebugSnapshot.captureVisibleWindows(label: "settings-\(tab.rawValue)")
                         }
                     }
                 }
+            }
+        }
+
+        // KNOT-HOOK: developer aid — Find inline edit flow (open -> type -> type -> cancel -> Cmd+Z) with stderr diagnostics
+        // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_EDIT_FLOW=1 are set)
+        if KnotDebugSnapshot.directory != nil,
+           ProcessInfo.processInfo.environment["KNOT_DEBUG_EDIT_FLOW"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.runDebugEditFlow()
             }
         }
 
@@ -396,11 +438,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || event.charactersIgnoringModifiers == "\n"
                 || event.charactersIgnoringModifiers == "\u{03}"
 
-            // KNOT-HOOK: Find mode key bindings (Cmd+1, Cmd+F, Up/Down, Return, Cmd+C, Cmd+Shift+C, Cmd+Delete, and text editing)
+            // KNOT-HOOK: Find mode key bindings; paused while inline editing (except Cmd+S and standard text editing)
             if self.appState.knotFindController.isActive {
                 let chars = event.charactersIgnoringModifiers?.lowercased()
                 let activeTextView = self.panel.firstResponder as? NSTextView
                 let hasIME = activeTextView?.hasMarkedText() ?? false
+
+                if self.appState.knotFindController.isEditing {
+                    if mods == .command, chars == "s", !hasIME {
+                        self.appState.knotFindController.saveEditing()
+                        return nil
+                    }
+                    // KNOT-HOOK: dispatch Cmd+Z / Cmd+Shift+Z exclusively to the current first responder's undoManager
+                    if chars == "z", (mods == .command || mods == [.command, .shift]) {
+                        self.performFirstResponderUndo(redo: mods.contains(.shift))
+                        return nil
+                    }
+                    if mods.contains(.command), let chars, let textView = activeTextView {
+                        switch chars {
+                        case "a": textView.selectAll(nil); return nil
+                        case "c": textView.copy(nil); return nil
+                        case "v": textView.paste(nil); return nil
+                        case "x": textView.cut(nil); return nil
+                        default:
+                            break
+                        }
+                    }
+                    return event
+                }
 
                 if mods.isEmpty {
                     if !hasIME {
@@ -424,12 +489,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return event
                 }
 
-                // KNOT-HOOK: Cmd+Delete in Find mode requests two-step deletion of the selected memory
-                if mods == .command, event.keyCode == 51, !hasIME {
-                    self.appState.knotFindController.requestDeleteSelected()
-                    return nil
-                }
-
                 if mods == .command, let chars {
                     if chars == "1" {
                         self.appState.knotFindController.leave()
@@ -437,6 +496,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     if chars == "f" {
                         self.appState.knotFindController.requestSearchFocus(selectAll: true)
+                        return nil
+                    }
+                    if chars == "e", !hasIME {
+                        self.appState.knotFindController.beginEditingSelected()
                         return nil
                     }
                     if chars == "c" {
@@ -454,18 +517,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return nil
                 }
 
+                // KNOT-HOOK: dispatch Cmd+Z / Cmd+Shift+Z exclusively to the current first responder's undoManager
+                if chars == "z", (mods == .command || mods == [.command, .shift]) {
+                    self.performFirstResponderUndo(redo: mods.contains(.shift))
+                    return nil
+                }
+
                 if mods.contains(.command), let chars, let textView = activeTextView {
                     switch chars {
                     case "a": textView.selectAll(nil); return nil
                     case "v": textView.paste(nil); return nil
                     case "x": textView.cut(nil); return nil
-                    case "z":
-                        if mods.contains(.shift) {
-                            textView.undoManager?.redo()
-                        } else {
-                            textView.undoManager?.undo()
-                        }
-                        return nil
                     default:
                         break
                     }
@@ -538,6 +600,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
 
+            // KNOT-HOOK: dispatch Cmd+Z / Cmd+Shift+Z strictly to the current first responder without fallback lookup
+            if chars == "z", (mods == .command || mods == [.command, .shift]) {
+                self.performFirstResponderUndo(redo: mods.contains(.shift))
+                return nil
+            }
+
             // KNOT-HOOK: prefer panel.firstResponder (NSTextView / field editor) so multi-field preview edits the active field
             let targetTextView: NSTextView? = (self.panel.firstResponder as? NSTextView)
                 ?? self.panel.contentView.flatMap { self.findTextView(in: $0) }
@@ -559,13 +627,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 textView.paste(nil)
                 return nil
             case "x": textView.cut(nil); return nil
-            case "z":
-                if mods.contains(.shift) {
-                    textView.undoManager?.redo()
-                } else {
-                    textView.undoManager?.undo()
-                }
-                return nil
             default: return event
             }
         }
@@ -772,7 +833,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if appState.knotFindController.isActive {
             appState.pauseIdle()
             appState.knotFindController.ensureSnapshotLoadedIfNeeded()
-            appState.knotFindController.requestSearchFocus(selectAll: false)
+            if appState.knotFindController.isEditing {
+                appState.knotFindController.requestEditFocus()
+            } else {
+                appState.knotFindController.requestSearchFocus(selectAll: false)
+            }
         } else {
             appState.resetIdle()
             focusComposingTextView(moveCursorToEnd: false)
@@ -807,6 +872,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // KNOT-HOOK: dismiss when clicking another window of this app (e.g. Settings)
+        if localOutsideClickMonitor == nil {
+            localOutsideClickMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown]
+            ) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleLocalMouseEvent(event)
+                }
+                return event
+            }
+        }
+
         if appActivateObserver == nil {
             appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
@@ -826,6 +903,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
         }
+        if let monitor = localOutsideClickMonitor { // KNOT-HOOK
+            NSEvent.removeMonitor(monitor)
+            localOutsideClickMonitor = nil
+        }
         if let observer = appActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             appActivateObserver = nil
@@ -834,9 +915,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         outsideLeftMouseDownHadIME = false
     }
 
-    // KNOT-HOOK: distinguish outside clicks (< 6pt) from drags and ignore clicks while IME has marked text
+    // KNOT-HOOK: distinguish outside clicks (< 6pt) from drags and ignore clicks while IME has marked text or panel is pinned
     private func handleOutsideMouseEvent(_ event: NSEvent) {
-        guard isPanelVisible else { return }
+        guard isPanelVisible, !appState.isPanelPinned else { return }
         switch event.type {
         case .leftMouseDown:
             outsideLeftMouseDownLocation = NSEvent.mouseLocation
@@ -866,9 +947,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // KNOT-HOOK: dismiss when switching to another app (Cmd+Tab / Dock), deferring if left mouse button is down
+    // KNOT-HOOK: dismiss panel on clicks in other windows of this app, ignoring pinned state, status bar, child windows, and transient popups
+    private func handleLocalMouseEvent(_ event: NSEvent) {
+        guard isPanelVisible, !appState.isPanelPinned, !panelHasMarkedText else { return }
+        guard let window = event.window, window !== panel else { return }
+
+        var ancestor = window.parent
+        while let current = ancestor {
+            if current === panel {
+                return
+            }
+            ancestor = current.parent
+        }
+
+        let windowClassName = String(describing: type(of: window))
+        if windowClassName.contains("NSStatusBarWindow")
+            || windowClassName.contains("Popover")
+            || windowClassName.contains("Menu")
+            || windowClassName.contains("ToolTip") {
+            return
+        }
+
+        hidePanel()
+    }
+
+    // KNOT-HOOK: dismiss when switching to another app (Cmd+Tab / Dock), deferring if pinned or left mouse button is down
     private func handleWorkspaceDidActivate(_ notification: Notification) {
-        guard isPanelVisible else { return }
+        guard isPanelVisible, !appState.isPanelPinned else { return }
         guard let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               activatedApp != NSRunningApplication.current else {
             return
@@ -896,7 +1001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.panel.orderOut(nil)
             self?.panel.alphaValue = 1
             // Revert to accessory so the dock icon disappears
-            NSApp.setActivationPolicy(.accessory)
+            if self?.settingsWindow == nil { // KNOT-HOOK: keep .regular while settings window is open
+                NSApp.setActivationPolicy(.accessory)
+            }
         })
     }
 
@@ -970,6 +1077,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // KNOT-HOOK: open themed settings window (width 600, top-edge-pinned animated height, transparent titlebar)
     func openSettings(tab: KnotSettingsTab? = nil) {
+        if isPanelVisible && !appState.isPanelPinned { // KNOT-HOOK: dismiss panel before opening or activating Settings unless pinned
+            hidePanel()
+        }
         let resolvedTab = resolveSettingsTab(explicitTab: tab)
 
         if let settingsWindow = settingsWindow {
@@ -1166,6 +1276,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         return nil
+    }
+
+    // KNOT-HOOK: clear panel's shared undo manager (and active field editor if any) when leaving inline edit or Find mode
+    private func clearPanelUndoHistory() {
+        if let activeTextView = panel?.firstResponder as? NSTextView, activeTextView.isFieldEditor {
+            activeTextView.undoManager?.removeAllActions()
+        }
+        panel?.undoManager?.removeAllActions()
+    }
+
+    // KNOT-HOOK: shared Cmd+Z / Cmd+Shift+Z dispatch used by both the key monitor and the debug edit flow
+    private func performFirstResponderUndo(redo: Bool) {
+        guard let textView = panel?.firstResponder as? NSTextView,
+              let undoManager = textView.undoManager else {
+            return
+        }
+        if redo {
+            if undoManager.canRedo {
+                undoManager.redo()
+            }
+        } else {
+            if undoManager.canUndo {
+                undoManager.undo()
+            }
+        }
+    }
+
+    // KNOT-HOOK: automated Find inline-edit debug flow (KNOT_DEBUG_SNAPSHOT_DIR + KNOT_DEBUG_EDIT_FLOW=1)
+    private func runDebugEditFlow() {
+        if !isPanelVisible {
+            showPanel()
+        }
+        appState.knotFindController.enter()
+        waitForDebugFindResultsAndStartEditFlow(attempt: 0)
+    }
+
+    private func waitForDebugFindResultsAndStartEditFlow(attempt: Int) {
+        let find = appState.knotFindController
+        let ready = find.hasLoadedSnapshot && !find.isLoading && !find.results.isEmpty
+        if !ready && attempt < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.waitForDebugFindResultsAndStartEditFlow(attempt: attempt + 1)
+            }
+            return
+        }
+
+        if !find.results.isEmpty {
+            // KNOT-HOOK (debug): KNOT_DEBUG_EDIT_PICK=shortest edits the shortest note instead
+            let pickShortest = ProcessInfo.processInfo.environment["KNOT_DEBUG_EDIT_PICK"] == "shortest"
+            let longestIndex = find.results.enumerated().max { lhs, rhs in
+                let lhsLen = find.entry(for: lhs.element.relativePath)?.note.body.utf16.count ?? 0
+                let rhsLen = find.entry(for: rhs.element.relativePath)?.note.body.utf16.count ?? 0
+                if lhsLen != rhsLen {
+                    return pickShortest ? lhsLen > rhsLen : lhsLen < rhsLen
+                }
+                return lhs.offset > rhs.offset
+            }?.offset ?? 0
+            find.select(index: longestIndex)
+            find.beginEditingSelected()
+        }
+
+        let insertRange = NSRange(location: NSNotFound, length: 0)
+        let steps: [(TimeInterval, String, () -> Void)] = [
+            (0.0, "edit-0-open", {}),
+            (1.2, "edit-1-typed", { [weak self] in
+                guard let self,
+                      let contentView = self.panel.contentView,
+                      let textView = self.findEditableTextView(in: contentView) else {
+                    return
+                }
+                if self.panel.firstResponder !== textView {
+                    self.panel.makeFirstResponder(textView)
+                }
+                let utf16Location = String(textView.string.prefix(10)).utf16.count
+                textView.setSelectedRange(NSRange(location: utf16Location, length: 0))
+                textView.insertText("【测试】", replacementRange: insertRange)
+            }),
+            (2.4, "edit-2-typed2", { [weak self] in
+                guard let self,
+                      let contentView = self.panel.contentView,
+                      let textView = self.findEditableTextView(in: contentView) else {
+                    return
+                }
+                if self.panel.firstResponder !== textView {
+                    self.panel.makeFirstResponder(textView)
+                }
+                textView.insertText("【测试】", replacementRange: insertRange)
+            }),
+            (3.6, "edit-3-cancelled", { [weak self] in
+                // Discard directly without two-Esc confirmation; never save.
+                self?.appState.knotFindController.cancelEditing()
+            }),
+            (4.8, "edit-4-after-undo", { [weak self] in
+                self?.performFirstResponderUndo(redo: false)
+            }),
+        ]
+
+        for (delay, label, action) in steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                action()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.logDebugEditStep(label)
+                    KnotDebugSnapshot.captureVisibleWindows(label: label)
+                }
+            }
+        }
+    }
+
+    // KNOT-HOOK: write one stderr diagnostic line per step of the Find inline-edit debug flow
+    private func logDebugEditStep(_ step: String) {
+        let textView = panel?.contentView.flatMap { findEditableTextView(in: $0) }
+        let selectedRangeStr = textView.map { NSStringFromRange($0.selectedRange()) } ?? "nil"
+        let scrollView = textView?.enclosingScrollView
+        let clipOriginYStr = scrollView.map { String(format: "%.1f", $0.contentView.bounds.origin.y) } ?? "nil"
+        let textFrameHeightStr = textView.map { String(format: "%.1f", $0.frame.height) } ?? "nil"
+        let scrollFrameHeightStr = scrollView.map { String(format: "%.1f", $0.frame.height) } ?? "nil"
+        let bodyLengthStr = textView.map { "\($0.string.count)" } ?? "nil"
+        let makeCount = CapturePanelTextView.makeNSViewCount
+        let line = "[KNOT-EDIT-DEBUG] step=\(step) selectedRange=\(selectedRangeStr) clipOriginY=\(clipOriginYStr) textHeight=\(textFrameHeightStr) scrollHeight=\(scrollFrameHeightStr) bodyLength=\(bodyLengthStr) makeNSViewCount=\(makeCount) textFrame=\(textView.map { NSStringFromRect($0.frame) } ?? "nil") clipFlipped=\(scrollView?.contentView.isFlipped ?? false) usedRect=\(textView.flatMap { tv in tv.layoutManager.map { NSStringFromRect($0.usedRect(for: tv.textContainer!)) } } ?? "nil") containerSize=\(textView.flatMap { $0.textContainer.map { NSStringFromSize($0.containerSize) } } ?? "nil") inset=\(textView.map { NSStringFromSize($0.textContainerInset) } ?? "nil")"
+        try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8))
     }
 
     // KNOT-HOOK: find composing EditableTextView specifically (ignoring NSTextField field editors)

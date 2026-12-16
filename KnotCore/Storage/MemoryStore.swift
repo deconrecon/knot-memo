@@ -66,6 +66,40 @@ public enum MemoryTrashError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Result of updating an existing memory file in place and rebuilding `INDEX.md`.
+public struct UpdateMemoryResult: Sendable {
+    public let note: MemoryNote
+    public let fileURL: URL
+    public let relativePath: String
+    /// Set when the memory was updated on disk but rebuilding `INDEX.md` failed.
+    public let indexError: Error?
+
+    public var didRebuildIndex: Bool { indexError == nil }
+
+    public init(
+        note: MemoryNote,
+        fileURL: URL,
+        relativePath: String,
+        indexError: Error? = nil
+    ) {
+        self.note = note
+        self.fileURL = fileURL
+        self.relativePath = relativePath
+        self.indexError = indexError
+    }
+}
+
+public enum MemoryUpdateError: Error, LocalizedError, Equatable, Sendable {
+    case changedOnDisk
+
+    public var errorDescription: String? {
+        switch self {
+        case .changedOnDisk:
+            return "Memory file was modified on disk"
+        }
+    }
+}
+
 /// Manages saving, naming, deduplicating, attachment import, and reading Markdown memories.
 public final class MemoryStore: @unchecked Sendable {
     public let rootDirectory: URL
@@ -347,6 +381,123 @@ public final class MemoryStore: @unchecked Sendable {
                 indexError: capturedIndexError
             )
         }
+    }
+
+    // KNOT-HOOK: in-place memory update with optimistic body concurrency check and index rebuild
+    public func updateMemoryAndRebuildIndex(
+        relativePath: String,
+        expectedBody: String,
+        newTitle: String,
+        newBody: String,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> UpdateMemoryResult {
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            guard fileManager.fileExists(atPath: noteURL.path) else {
+                throw MemoryTrashError.notFound(relativePath)
+            }
+
+            let content = try String(contentsOf: noteURL, encoding: .utf8)
+            let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                ?? Date(timeIntervalSince1970: 0)
+            var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+
+            guard Self.bodiesMatch(note.body, expected: expectedBody) else {
+                throw MemoryUpdateError.changedOnDisk
+            }
+
+            let trimmedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty {
+                note.title = trimmedTitle
+            }
+            note.body = newBody
+            note.updated = now()
+
+            var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
+            if !markdown.hasSuffix("\n") {
+                markdown += "\n"
+            }
+            try markdown.write(to: noteURL, atomically: true, encoding: .utf8)
+
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            } catch {
+                capturedIndexError = error
+            }
+
+            return UpdateMemoryResult(
+                note: note,
+                fileURL: noteURL,
+                relativePath: relativePath,
+                indexError: capturedIndexError
+            )
+        }
+    }
+
+    // KNOT-HOOK: toggle one Markdown task checkbox and rebuild index using the store's time zone for `today`
+    public func toggleTaskAndRebuildIndex(
+        relativePath: String,
+        taskIndex: Int,
+        expectedText: String,
+        done: Bool,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> UpdateMemoryResult {
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+        guard fileManager.fileExists(atPath: noteURL.path) else {
+            throw MemoryTrashError.notFound(relativePath)
+        }
+
+        let content = try String(contentsOf: noteURL, encoding: .utf8)
+        let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+            ?? Date(timeIntervalSince1970: 0)
+        let existingNote = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+
+        let today = MemoryTasks.formatDate(now(), timeZone: timeZone)
+        let updatedBody = try MemoryTasks.toggling(
+            body: existingNote.body,
+            taskIndex: taskIndex,
+            expectedText: expectedText,
+            done: done,
+            today: today
+        )
+
+        return try updateMemoryAndRebuildIndex(
+            relativePath: relativePath,
+            expectedBody: existingNote.body,
+            newTitle: existingNote.title,
+            newBody: updatedBody,
+            taxonomy: taxonomy,
+            language: language,
+            indexBuilder: indexBuilder
+        )
+    }
+
+    private static func bodiesMatch(_ diskBody: String, expected: String) -> Bool {
+        let normalizedDisk = diskBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let normalizedExpected = expected
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalizedDisk == normalizedExpected {
+            return true
+        }
+        if !normalizedExpected.hasSuffix("\n") && normalizedDisk == normalizedExpected + "\n" {
+            return true
+        }
+        return false
     }
 
     /// Accepts only `<category>/<file>.md` inside the root: no `..`, no absolute paths, not the

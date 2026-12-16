@@ -20,9 +20,17 @@ final class AppState: ObservableObject {
     /// If the user submits while dictation is still finalizing, defer until final transcript arrives.
     private var pendingSubmitAfterDictation: CaptureMode?
     private var pendingDictationFlushTimer: Timer?
-    // KNOT-HOOK: Knot flow controller, find controller, and deferred secondary-submit flag
+    // KNOT-HOOK: Knot flow controller, find controller, pin state, and deferred secondary-submit flag
+    static let panelPinnedDefaultsKey = "KnotPanelPinned"
     let knotController = KnotFlowController(settingsStore: .shared)
     let knotFindController = KnotFindController(settingsStore: .shared)
+    @Published var isPanelPinned: Bool {
+        didSet {
+            if oldValue != isPanelPinned {
+                UserDefaults.standard.set(isPanelPinned, forKey: Self.panelPinnedDefaultsKey)
+            }
+        }
+    }
     private var pendingKnotSecondarySubmit = false
     @Published var isDragOver = false
     @Published var toastMessage: String?
@@ -59,6 +67,7 @@ final class AppState: ObservableObject {
     private var inflightRunsPath: String { appSupportDir + "/inflight-agent-runs.json" }
 
     init() {
+        self.isPanelPinned = UserDefaults.standard.bool(forKey: Self.panelPinnedDefaultsKey) // KNOT-HOOK
         loadPersistedSession()
         recoverInterruptedAgentRuns()
         restoreNextFailedDraftIfEmpty()

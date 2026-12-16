@@ -81,6 +81,21 @@ struct LLMClientTests {
         #expect(user.contains("下午三点"))
     }
 
+    @Test("PromptBuilder includes bilingual task checkbox and due-date marker guidance")
+    func promptBuilderTaskCheckboxRule() {
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let context = PromptContext(
+            rawInput: "明天提交测试报告",
+            taxonomy: taxonomy,
+            currentDate: fixedDate(),
+            timeZone: utcPlus8
+        )
+
+        let system = PromptBuilder.buildSystemPrompt(context: context)
+        #expect(system.contains("- [ ]"))
+        #expect(system.contains("📅"))
+    }
+
     @Test("Builds OpenAI-compatible payload without Authorization when API key is empty and applies thinkingMode")
     func requestFormatAndThinkingMode() async throws {
         let responseBody = try makeChatCompletionData(

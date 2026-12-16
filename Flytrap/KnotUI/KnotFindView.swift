@@ -19,6 +19,8 @@ struct KnotFindView: View {
     @Environment(\.knotTheme) private var theme
     @State private var isComposingSearchIME: Bool = false
     @State private var showSlowLoadingHint: Bool = false
+    @State private var hoveredRowIndex: Int? = nil // KNOT-HOOK
+    @State private var editBodyLayoutRevision: Int = 0 // KNOT-HOOK
 
     private static let shortDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -31,7 +33,14 @@ struct KnotFindView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchRow
+                .opacity(findController.isEditing ? 0.45 : 1.0)
+                .disabled(findController.isEditing)
+                .allowsHitTesting(!findController.isEditing)
+
             categoryRow
+                .opacity(findController.isEditing ? 0.45 : 1.0)
+                .disabled(findController.isEditing)
+                .allowsHitTesting(!findController.isEditing)
 
             if theme.usesCardShell {
                 bodyContent
@@ -101,6 +110,11 @@ struct KnotFindView: View {
         guard findController.isRootDirectoryConfigured else { return nil }
         // While the snapshot is still loading, an empty list does not mean "0 results".
         if findController.isLoading && findController.results.isEmpty { return nil }
+        // KNOT-HOOK: To-Do view count header
+        if findController.showsTodosOnly {
+            guard !findController.results.isEmpty || findController.hasQuery else { return nil }
+            return settings.tf(.findTodoCount, findController.results.count)
+        }
         if findController.hasQuery {
             return settings.tf(.findResultCount, findController.results.count)
         }
@@ -118,6 +132,13 @@ struct KnotFindView: View {
                 ForEach(settings.taxonomy.categoryNames, id: \.self) { categoryName in
                     categoryButton(title: categoryName, category: categoryName)
                 }
+
+                // KNOT-HOOK: separator + To-Do filter item
+                Rectangle()
+                    .fill(theme.line)
+                    .frame(width: 1, height: 14)
+
+                todoFilterButton
             }
             .padding(.horizontal, 20)
         }
@@ -125,7 +146,7 @@ struct KnotFindView: View {
     }
 
     private func categoryButton(title: String, category: String?) -> some View {
-        let isSelected = (findController.selectedCategory == category)
+        let isSelected = !findController.showsTodosOnly && (findController.selectedCategory == category)
         return Button(action: {
             findController.selectCategory(category)
         }) {
@@ -139,13 +160,33 @@ struct KnotFindView: View {
         .buttonStyle(.plain)
     }
 
+    // KNOT-HOOK: "☐ 待办" filter button matching category tab styling
+    private var todoFilterButton: some View {
+        let isSelected = findController.showsTodosOnly
+        return Button(action: {
+            findController.selectTodos()
+        }) {
+            HStack(spacing: 4) {
+                Image(systemName: "square")
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                Text(settings.t(.findCategoryTodos))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isSelected ? theme.text : theme.text2)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Body Content
 
     @ViewBuilder
     private var bodyContent: some View {
         if !findController.isRootDirectoryConfigured {
             unconfiguredRootBody
-        } else if !findController.results.isEmpty {
+        } else if !findController.results.isEmpty || findController.isEditing {
             splitResultsBody
         } else if findController.isLoading {
             loadingBody
@@ -153,6 +194,8 @@ struct KnotFindView: View {
             noResultsActionBarBody
         } else if findController.snapshot.isEmpty {
             compactMessageBody(settings.t(.findEmptyVaultMessage))
+        } else if findController.showsTodosOnly {
+            compactMessageBody(settings.t(.findEmptyTodosMessage))
         } else {
             compactMessageBody(settings.t(.findEmptyCategoryMessage))
         }
@@ -164,12 +207,15 @@ struct KnotFindView: View {
                 .frame(width: Self.listWidth)
                 .frame(maxHeight: .infinity)
                 .background(theme.usesCardShell ? Color.clear : theme.panel)
+                .opacity(findController.isEditing ? 0.45 : 1.0)
+                .disabled(findController.isEditing)
+                .allowsHitTesting(!findController.isEditing)
 
             Rectangle()
                 .fill(theme.line)
                 .frame(width: 1)
 
-            previewColumn
+            rightDetailColumn
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.surface)
         }
@@ -203,6 +249,14 @@ struct KnotFindView: View {
                 }
             }
         }
+        // KNOT-HOOK: select the hovered row immediately when right-clicking to open its context menu
+        .background(
+            KnotRightClickMonitor(isEnabled: !findController.isEditing) {
+                if let hovered = hoveredRowIndex {
+                    findController.select(index: hovered)
+                }
+            }
+        )
     }
 
     private func resultRow(
@@ -252,21 +306,29 @@ struct KnotFindView: View {
                     .fixedSize()
             }
 
-            let listSnippet = Self.listSnippet(for: result, terms: terms)
-            if !listSnippet.isEmpty {
-                Text(
-                    highlightedAttributedString(
-                        listSnippet,
-                        terms: terms,
-                        baseColor: snippetBaseColor,
-                        highlightColor: snippetHighlightColor,
-                        fontSize: 12,
-                        baseWeight: .regular,
-                        highlightWeight: snippetHighlightWeight
-                    )
+            if findController.showsTodosOnly {
+                todoRowSubtitle(
+                    for: result.relativePath,
+                    isClearSelected: isClearSelected,
+                    fallbackColor: snippetBaseColor
                 )
-                .lineLimit(1)
-                .truncationMode(.tail)
+            } else {
+                let listSnippet = Self.listSnippet(for: result, terms: terms)
+                if !listSnippet.isEmpty {
+                    Text(
+                        highlightedAttributedString(
+                            listSnippet,
+                            terms: terms,
+                            baseColor: snippetBaseColor,
+                            highlightColor: snippetHighlightColor,
+                            fontSize: 12,
+                            baseWeight: .regular,
+                            highlightWeight: snippetHighlightWeight
+                        )
+                    )
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                }
             }
         }
         .padding(.vertical, 10)
@@ -278,15 +340,151 @@ struct KnotFindView: View {
         )
         .padding(.horizontal, 6)
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredRowIndex = index
+            } else if hoveredRowIndex == index {
+                hoveredRowIndex = nil
+            }
+        }
         .onTapGesture {
             findController.select(index: index)
             if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
                 findController.openSelected()
             }
         }
+        // KNOT-HOOK: row context menu (Open, Edit, Copy body, Copy path, Move to Trash...)
+        .contextMenu {
+            Button(settings.t(.findActionOpen)) {
+                findController.select(index: index)
+                findController.openSelected()
+            }
+            Button(settings.t(.findActionEdit)) {
+                findController.select(index: index)
+                findController.beginEditingSelected()
+            }
+            Button(settings.t(.findActionCopyBody)) {
+                findController.select(index: index)
+                findController.copySelectedBody()
+            }
+            Button(settings.t(.findActionCopyPath)) {
+                findController.select(index: index)
+                findController.copySelectedPath()
+            }
+            Divider()
+            Button(role: .destructive) {
+                findController.select(index: index)
+                findController.beginDeleteConfirmation(for: result.relativePath)
+            } label: {
+                Text(settings.t(.findActionMoveToTrashEllipsis))
+            }
+        }
     }
 
-    // MARK: - Right Column: Preview Pane
+    // KNOT-HOOK: To-Do view row second line (overdue / due today / count + future due / count only)
+    @ViewBuilder
+    private func todoRowSubtitle(
+        for relativePath: String,
+        isClearSelected: Bool,
+        fallbackColor: Color
+    ) -> some View {
+        if let summary = findController.todoSummary(for: relativePath) {
+            let today = findController.effectiveTodayString
+            let labelAndStyle: (text: String, color: Color, weight: Font.Weight) = {
+                if summary.openCount == 0 {
+                    return (settings.t(.findTodoRowAllDone), fallbackColor, .regular)
+                }
+                guard let due = summary.earliestDue else {
+                    return (settings.tf(.findTodoRowCount, summary.openCount), fallbackColor, .regular)
+                }
+                let shortDue = due.count == 10 ? String(due.dropFirst(5)) : due
+                if due < today {
+                    return (
+                        settings.tf(.findTodoRowOverdue, shortDue),
+                        isClearSelected ? .white : Color(nsColor: .systemRed),
+                        isClearSelected ? .semibold : .medium
+                    )
+                }
+                if due == today {
+                    return (
+                        settings.t(.findTodoRowDueToday),
+                        isClearSelected ? .white : theme.accent,
+                        isClearSelected ? .semibold : .medium
+                    )
+                }
+                return (
+                    settings.tf(.findTodoRowDueFuture, summary.openCount, shortDue),
+                    fallbackColor,
+                    .regular
+                )
+            }()
+
+            Text(labelAndStyle.text)
+                .font(.system(size: 12, weight: labelAndStyle.weight))
+                .foregroundColor(labelAndStyle.color)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    // MARK: - Right Column: Preview or Inline Editor
+
+    @ViewBuilder
+    private var rightDetailColumn: some View {
+        if let editState = findController.editState {
+            editorColumn(editState: editState)
+        } else {
+            previewColumn
+        }
+    }
+
+    // KNOT-HOOK: inline Markdown editor replacing preview pane when editing
+    private func editorColumn(editState: KnotFindController.EditState) -> some View {
+        let titleBinding = Binding<String>(
+            get: { findController.editState?.title ?? editState.title },
+            set: { findController.updateEditTitle($0) }
+        )
+        let bodyBinding = Binding<String>(
+            get: { findController.editState?.body ?? editState.body },
+            set: { findController.updateEditBody($0) }
+        )
+
+        return VStack(alignment: .leading, spacing: 0) {
+            TextField(settings.t(.titlePlaceholder), text: titleBinding)
+                .textFieldStyle(.plain)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(theme.text)
+                .tint(theme.accent)
+
+            Rectangle()
+                .fill(theme.line)
+                .frame(height: 1)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+            CapturePanelTextView(
+                text: bodyBinding,
+                fontSize: 14,
+                lineHeightMultiple: 1.45, // KNOT-HOOK: raw Markdown reads denser than the rendered preview
+                minLines: 12,
+                maxLines: 12,
+                textColor: theme.textNS,
+                insertionPointColor: theme.accentNS,
+                placeholder: settings.t(.bodyPlaceholder),
+                placeholderColor: theme.text2NS,
+                layoutRevision: editBodyLayoutRevision,
+                onLayoutInvalidated: { editBodyLayoutRevision &+= 1 },
+                startsAtTop: true
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(.top, 18)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(KnotEditFocusAnchor(focusSignal: findController.editFocusSignal))
+        .id("editor-\(editState.relativePath)")
+    }
 
     @ViewBuilder
     private var previewColumn: some View {
@@ -312,13 +510,22 @@ struct KnotFindView: View {
 
                     KnotMarkdownPreviewView(
                         markdown: note.body,
-                        rootDirectoryURL: settings.rootDirectoryURL
+                        rootDirectoryURL: settings.rootDirectoryURL,
+                        todayString: findController.effectiveTodayString,
+                        onToggleTask: { task in
+                            findController.toggleTask(task, in: entry.relativePath)
+                        }
                     )
                     .padding(.top, 16)
                 }
                 .padding(.vertical, 20)
                 .padding(.horizontal, 24)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                // KNOT-HOOK: double-clicking preview enters inline edit mode
+                .onTapGesture(count: 2) {
+                    findController.beginEditingSelected()
+                }
             }
             .id(entry.relativePath)
         } else {
@@ -699,14 +906,16 @@ private struct KnotSearchTextField: NSViewRepresentable {
 private struct KnotMarkdownPreviewView: View {
     let markdown: String
     let rootDirectoryURL: URL?
+    let todayString: String // KNOT-HOOK
+    var onToggleTask: ((MemoryTask) -> Void)? = nil // KNOT-HOOK
 
     @Environment(\.knotTheme) private var theme
-    @State private var isComposingSearchIME: Bool = false
 
     private enum Block: Identifiable {
         case heading(id: Int, text: String)
         case rawRecordHeading(id: Int, text: String)
         case paragraph(id: Int, text: String)
+        case taskItem(id: Int, task: MemoryTask, indentLevel: Int) // KNOT-HOOK
         case listItem(id: Int, marker: String, text: String, indentLevel: Int)
         case indentedLine(id: Int, text: String, indentLevel: Int)
         case blockquote(id: Int, text: String)
@@ -717,6 +926,7 @@ private struct KnotMarkdownPreviewView: View {
             case .heading(let id, _),
                  .rawRecordHeading(let id, _),
                  .paragraph(let id, _),
+                 .taskItem(let id, _, _),
                  .listItem(let id, _, _, _),
                  .indentedLine(let id, _, _),
                  .blockquote(let id, _),
@@ -779,6 +989,48 @@ private struct KnotMarkdownPreviewView: View {
                 .foregroundColor(theme.text)
                 .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
+
+        // KNOT-HOOK: interactive Markdown task checkbox with optional due-date chip (done date hidden)
+        case .taskItem(_, let task, let indentLevel):
+            HStack(alignment: .top, spacing: 7) {
+                Button(action: {
+                    onToggleTask?(task)
+                }) {
+                    Image(systemName: task.isDone ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundColor(task.isDone ? theme.accent : theme.text2)
+                        .frame(width: 16, height: 21, alignment: .center)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(inlineMarkdown(task.text))
+                        .font(.system(size: 14))
+                        .strikethrough(task.isDone, color: theme.text2)
+                        .foregroundColor(task.isDone ? theme.text2 : theme.text)
+                        .lineSpacing(5.5)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let due = task.due {
+                        HStack(spacing: 3) {
+                            Image(systemName: "calendar")
+                                .font(.system(size: 10))
+                            Text(verbatim: due)
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                        .foregroundColor(taskDueColor(due: due, isDone: task.isDone))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(theme.chipBg)
+                        )
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.leading, CGFloat(indentLevel) * 14 + 2)
 
         case .listItem(_, let marker, let text, let indentLevel):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -872,6 +1124,19 @@ private struct KnotMarkdownPreviewView: View {
         .buttonStyle(.plain)
     }
 
+    private func taskDueColor(due: String, isDone: Bool) -> Color {
+        if isDone {
+            return theme.text2
+        }
+        if due < todayString {
+            return Color(nsColor: .systemRed)
+        }
+        if due == todayString {
+            return theme.accent
+        }
+        return theme.text2
+    }
+
     private func inlineMarkdown(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
@@ -905,6 +1170,14 @@ private struct KnotMarkdownPreviewView: View {
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
 
+        // KNOT-HOOK: reuse MemoryTasks.parse so checkbox indices, code-fence skipping, and raw-record cutoff stay identical
+        let parsedTasks = MemoryTasks.parse(body: normalized)
+        var tasksByLine: [Int: MemoryTask] = [:]
+        tasksByLine.reserveCapacity(parsedTasks.count)
+        for task in parsedTasks {
+            tasksByLine[task.lineIndex] = task
+        }
+
         var mainBlocks: [Block] = []
         var rawRecordBlocks: [Block] = []
         var imagePaths: [String] = []
@@ -931,7 +1204,7 @@ private struct KnotMarkdownPreviewView: View {
             nextID += 1
         }
 
-        for rawLine in lines {
+        for (lineIndex, rawLine) in lines.enumerated() {
             let trimmedFence = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmedFence.hasPrefix("```") {
                 flushParagraph()
@@ -956,6 +1229,15 @@ private struct KnotMarkdownPreviewView: View {
             for path in extractedPaths where !seenImages.contains(path) {
                 seenImages.insert(path)
                 imagePaths.append(path)
+            }
+
+            // KNOT-HOOK: interactive task items outside code blocks and raw record section
+            if !inRawRecord, let task = tasksByLine[lineIndex] {
+                flushParagraph()
+                let indentLevel = countLeadingSpaces(rawLine) / 2
+                appendBlock(.taskItem(id: nextID, task: task, indentLevel: indentLevel))
+                nextID += 1
+                continue
             }
 
             let trimmed = lineWithoutImages.trimmingCharacters(in: .whitespaces)
@@ -1110,5 +1392,126 @@ private struct KnotMarkdownPreviewView: View {
         let body = nsLine.substring(with: match.range(at: 3))
         let indent = countLeadingSpaces(leadingStr) / 2
         return (indent, marker, body)
+    }
+}
+
+// MARK: - Right-Click Row Selection & Editor Focus Helpers (KNOT-HOOK)
+
+private struct KnotRightClickMonitor: NSViewRepresentable {
+    let isEnabled: Bool
+    let onRightClick: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled, onRightClick: onRightClick)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onRightClick = onRightClick
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class Coordinator {
+        var isEnabled: Bool
+        var onRightClick: () -> Void
+        private weak var hostView: NSView?
+        private var monitor: Any?
+
+        init(isEnabled: Bool, onRightClick: @escaping () -> Void) {
+            self.isEnabled = isEnabled
+            self.onRightClick = onRightClick
+        }
+
+        func attach(to view: NSView) {
+            hostView = view
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleRightMouseDown(event)
+                }
+                return event
+            }
+        }
+
+        func detach() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            hostView = nil
+        }
+
+        @MainActor
+        private func handleRightMouseDown(_ event: NSEvent) {
+            guard isEnabled,
+                  let view = hostView,
+                  let window = view.window,
+                  event.window === window else {
+                return
+            }
+            let localPoint = view.convert(event.locationInWindow, from: nil)
+            if view.bounds.contains(localPoint) {
+                onRightClick()
+            }
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+    }
+}
+
+private struct KnotEditFocusAnchor: NSViewRepresentable {
+    let focusSignal: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.lastSignal = -1
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard focusSignal != 0, focusSignal != context.coordinator.lastSignal else { return }
+        context.coordinator.lastSignal = focusSignal
+        DispatchQueue.main.async {
+            guard let window = nsView.window,
+                  let contentView = window.contentView,
+                  let textView = Self.findEditableTextView(in: contentView) else {
+                return
+            }
+            window.makeFirstResponder(textView)
+        }
+    }
+
+    private static func findEditableTextView(in view: NSView) -> EditableTextView? {
+        if let tv = view as? EditableTextView {
+            return tv
+        }
+        for subview in view.subviews {
+            if let found = findEditableTextView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    final class Coordinator {
+        var lastSignal: Int = 0
     }
 }

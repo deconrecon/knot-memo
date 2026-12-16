@@ -79,10 +79,12 @@ struct KnotPanelView: View {
             isDiscardHolding: appState.isDiscardHolding,
             fallbackToastMessage: appState.toastMessage,
             fallbackToastIsError: appState.toastIsError,
+            isPanelPinned: appState.isPanelPinned, // KNOT-HOOK
             onToggleDictation: onToggleDictation,
             onOpenSettings: onOpenSettings,
             onOpenLibrarySettings: onOpenLibrarySettings,
             onDismissPanel: { appState.onDismiss?() },
+            onTogglePin: { appState.isPanelPinned.toggle() }, // KNOT-HOOK
             onSwitchToAgentMode: {
                 findController.leave()
                 appState.captureMode = .agent
@@ -212,6 +214,7 @@ struct KnotPanelShellView: View {
     var isDiscardHolding: Bool = false
     var fallbackToastMessage: String? = nil
     var fallbackToastIsError: Bool = false
+    var isPanelPinned: Bool = false // KNOT-HOOK
 
     // Static overrides for deterministic offscreen gallery captures
     var fixedThinkingElapsed: Double? = nil
@@ -222,6 +225,7 @@ struct KnotPanelShellView: View {
     var onOpenSettings: (() -> Void)? = nil
     var onOpenLibrarySettings: (() -> Void)? = nil
     var onDismissPanel: (() -> Void)? = nil
+    var onTogglePin: (() -> Void)? = nil // KNOT-HOOK
     var onSwitchToAgentMode: (() -> Void)? = nil
     var onSwitchToKnotMode: (() -> Void)? = nil
     var onSubmitAgentPrimary: (() -> Void)? = nil
@@ -640,48 +644,158 @@ struct KnotPanelShellView: View {
                     savingFooter
                 }
             }
+
+            pinFooterControl // KNOT-HOOK
         }
         .padding(.horizontal, 12)
         .frame(height: 32)
         .background(theme.bar)
     }
 
+    // KNOT-HOOK: pin toggle shown at the far right of footerBar in every panel state
+    private var pinFooterControl: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(theme.line)
+                .frame(width: 1, height: 14)
+
+            Button(action: { onTogglePin?() }) {
+                Image(systemName: isPanelPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundColor(isPanelPinned ? theme.accent : theme.text2)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(settings.t(isPanelPinned ? .panelUnpinHelp : .panelPinHelp))
+        }
+    }
+
     @ViewBuilder
     private var findFooter: some View {
-        if let selected = findController.selectedResult {
-            KnotKeycapActionButton(
-                keycap: "↩",
-                label: settings.t(.findActionOpen),
-                action: { findController.openSelected() }
+        if findController.isEditing {
+            // KNOT-HOOK: Find inline editing footer (Cmd+S Save with dirty dot, Esc Cancel)
+            editSaveActionButton(
+                hasChanges: findController.hasUnsavedEdits,
+                action: { findController.saveEditing() }
             )
 
             KnotKeycapActionButton(
-                keycap: "⌘C",
-                label: settings.t(.findActionCopyBody),
-                action: { findController.copySelectedBody() }
+                keycap: "esc",
+                label: settings.t(.cancel),
+                action: { findController.handleEditEscape() }
             )
 
-            KnotKeycapActionButton(
-                keycap: "⌘⇧C",
-                label: settings.t(.findActionCopyPath),
-                action: { findController.copySelectedPath() }
-            )
+            Spacer(minLength: 4)
+        } else if findController.pendingDeletePath != nil {
+            // KNOT-HOOK: mouse-only delete confirmation footer bar
+            let displayTitle = Self.truncatedDeleteTitle(findController.pendingDeleteTitle ?? "")
+            Text(settings.tf(.findDeleteConfirmPrompt, displayTitle))
+                .font(.system(size: 12))
+                .foregroundColor(theme.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
 
-            let isConfirmingDelete = findController.pendingDeletePath == selected.relativePath
+            Spacer(minLength: 8)
+
+            Button(action: { findController.confirmPendingDelete() }) {
+                Text(settings.t(.findActionMoveToTrash))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Color(nsColor: .systemRed))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+
+            Button(action: { findController.cancelPendingDelete() }) {
+                Text(settings.t(.cancel))
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.text2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        } else {
+            if findController.selectedResult != nil {
+                KnotKeycapActionButton(
+                    keycap: "↩",
+                    label: settings.t(.findActionOpen),
+                    action: { findController.openSelected() }
+                )
+
+                // KNOT-HOOK: Cmd+E Edit button
+                KnotKeycapActionButton(
+                    keycap: "⌘E",
+                    label: settings.t(.findActionEdit),
+                    action: { findController.beginEditingSelected() }
+                )
+
+                KnotKeycapActionButton(
+                    keycap: "⌘C",
+                    label: settings.t(.findActionCopyBody),
+                    action: { findController.copySelectedBody() }
+                )
+
+                KnotKeycapActionButton(
+                    keycap: "⌘⇧C",
+                    label: settings.t(.findActionCopyPath),
+                    action: { findController.copySelectedPath() }
+                )
+            }
+
+            Spacer(minLength: 4)
+
             KnotKeycapActionButton(
-                keycap: "⌘⌫",
-                label: settings.t(isConfirmingDelete ? .settingsCategoryConfirmDelete : .settingsCategoryDelete),
-                action: { findController.requestDeleteSelected() }
+                keycap: "⌘1",
+                label: settings.t(.findActionBackToCapture),
+                action: { findController.leave() }
             )
         }
+    }
 
-        Spacer(minLength: 4)
+    private func editSaveActionButton(hasChanges: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: theme.usesKeycapChrome ? 5 : 3) {
+                if theme.usesKeycapChrome {
+                    Text(verbatim: "⌘S")
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundColor(theme.text2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: theme.keycapRadius, style: .continuous)
+                                .fill(theme.keycapBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: theme.keycapRadius, style: .continuous)
+                                .strokeBorder(theme.keycapBorder, lineWidth: 1)
+                        )
+                } else {
+                    Text(verbatim: "⌘S")
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundColor(theme.text2)
+                }
 
-        KnotKeycapActionButton(
-            keycap: "⌘1",
-            label: settings.t(.findActionBackToCapture),
-            action: { findController.leave() }
-        )
+                if hasChanges {
+                    Circle()
+                        .fill(theme.accent)
+                        .frame(width: 5, height: 5)
+                }
+
+                Text(settings.t(.saveNote))
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.text2)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private static func truncatedDeleteTitle(_ title: String, limit: Int = 20) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        return String(trimmed.prefix(limit)) + "…"
     }
 
     @ViewBuilder

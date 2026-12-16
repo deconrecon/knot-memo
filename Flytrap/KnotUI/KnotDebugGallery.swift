@@ -27,6 +27,7 @@ enum KnotDebugGallery {
         let fixedThinkingElapsed: Double?
         let forcedGrillingFocusIndex: Int?
         let forceShowModelTooltip: Bool
+        let isPanelPinned: Bool
         let toastMessage: String?
         let toastIsError: Bool
         let showOpenSettingsHint: Bool
@@ -37,8 +38,12 @@ enum KnotDebugGallery {
         let slug: String
         let query: String
         let selectedCategory: String?
+        let showsTodosOnly: Bool
+        let debugTodayString: String?
         let results: [MemorySearchResult]
         let selectedIndex: Int
+        let editState: KnotFindController.EditState?
+        let pendingDeletePath: String?
     }
 
     static func runAndExit(to outputDir: URL) -> Never {
@@ -127,6 +132,7 @@ enum KnotDebugGallery {
                         findController: findController,
                         settings: settings,
                         textInput: .constant(sample.textInput),
+                        isPanelPinned: sample.isPanelPinned,
                         fixedThinkingElapsed: sample.fixedThinkingElapsed,
                         forcedGrillingFocusIndex: sample.forcedGrillingFocusIndex,
                         forceShowModelTooltip: sample.forceShowModelTooltip
@@ -144,7 +150,7 @@ enum KnotDebugGallery {
                     )
                 }
 
-                // Find mode gallery: 10-find-results, 11-find-recent, 12-find-empty (680pt wide)
+                // Find mode gallery: 10-find-results .. 15-find-delete-confirm (680pt wide)
                 baseConfig.rootDirectoryPath = findTempRoot.path
                 settings.config = baseConfig
                 controller.applyDebugGalleryState(.composing(ComposingContext(rawInput: "")))
@@ -154,9 +160,13 @@ enum KnotDebugGallery {
                         isActive: true,
                         query: findSample.query,
                         selectedCategory: findSample.selectedCategory,
+                        showsTodosOnly: findSample.showsTodosOnly,
+                        debugTodayString: findSample.debugTodayString,
                         snapshot: findEntries,
                         results: findSample.results,
-                        selectedIndex: findSample.selectedIndex
+                        selectedIndex: findSample.selectedIndex,
+                        editState: findSample.editState,
+                        pendingDeletePath: findSample.pendingDeletePath
                     )
 
                     let rootView = KnotPanelShellView(
@@ -238,6 +248,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -252,6 +263,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -269,6 +281,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: 4.2,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -292,6 +305,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: 1,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -322,6 +336,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -352,6 +367,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -365,6 +381,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: settings.t(.errorModelUnavailable),
             toastIsError: true,
             showOpenSettingsHint: true
@@ -391,6 +408,7 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: false,
+            isPanelPinned: false,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -404,6 +422,22 @@ enum KnotDebugGallery {
             fixedThinkingElapsed: nil,
             forcedGrillingFocusIndex: nil,
             forceShowModelTooltip: true,
+            isPanelPinned: false,
+            toastMessage: nil,
+            toastIsError: false,
+            showOpenSettingsHint: false
+        )
+
+        // KNOT-HOOK: Capture mode with pinned panel button active
+        let capturePinned = SampleCase(
+            index: 16,
+            slug: "capture-pinned",
+            state: .composing(ComposingContext(rawInput: sampleSentence)),
+            textInput: sampleSentence,
+            fixedThinkingElapsed: nil,
+            forcedGrillingFocusIndex: nil,
+            forceShowModelTooltip: false,
+            isPanelPinned: true,
             toastMessage: nil,
             toastIsError: false,
             showOpenSettingsHint: false
@@ -419,6 +453,7 @@ enum KnotDebugGallery {
             toastError,
             composingImage,
             modelHover,
+            capturePinned,
         ]
     }
 
@@ -621,6 +656,58 @@ enum KnotDebugGallery {
                     model: nil
                 )
             ),
+            // KNOT-HOOK: generic To-Do samples (overdue, due today, no due date) for 13-find-todos
+            SeedMemory(
+                date: makeGalleryDate(day: 6, hour: 15, minute: 0),
+                hex: "a011",
+                draft: MemoryDraft(
+                    title: "版本发布前核对清单",
+                    category: L10n.categoryWork.text(.zhHans),
+                    tags: ["发布", "清单"],
+                    summary: "上线前逐项核对构建说明和接口文档",
+                    body: """
+                    - [x] 整理上周构建变更说明 ✅ 2026-12-13
+                    - [ ] 核对发布说明与接口示例 📅 2026-12-14
+                    """,
+                    rawInput: "发布前记得核对说明和接口示例",
+                    status: .organized,
+                    model: "sample-model"
+                )
+            ),
+            SeedMemory(
+                date: makeGalleryDate(day: 5, hour: 11, minute: 20),
+                hex: "a012",
+                draft: MemoryDraft(
+                    title: "年底账单与报销整理",
+                    category: L10n.categoryWork.text(.zhHans),
+                    tags: ["报销", "日程"],
+                    summary: "今天内把电子发票导出并提交报销申请",
+                    body: """
+                    - [ ] 导出本月差旅电子发票 📅 2026-12-16
+                    - [ ] 提交费用报销申请 📅 2026-12-16
+                    """,
+                    rawInput: "今天整理差旅发票并报销",
+                    status: .organized,
+                    model: "sample-model"
+                )
+            ),
+            SeedMemory(
+                date: makeGalleryDate(day: 4, hour: 18, minute: 0),
+                hex: "a013",
+                draft: MemoryDraft(
+                    title: "常用脚本与工具整理",
+                    category: L10n.categoryReference.text(.zhHans),
+                    tags: ["效率", "脚本"],
+                    summary: "抽空补齐本地备份脚本说明和命令行速查表",
+                    body: """
+                    - [ ] 补充本地备份脚本使用说明
+                    - [ ] 整理命令行速查清单
+                    """,
+                    rawInput: "有空整理下本地备份脚本和命令行速查",
+                    status: .organized,
+                    model: "sample-model"
+                )
+            ),
         ]
 
         for seed in seeds {
@@ -650,6 +737,25 @@ enum KnotDebugGallery {
             MemorySearchQuery(text: "8000 端口", limit: KnotFindController.maxSearchResults),
             in: entries
         )
+        let resultsTodos = KnotFindController.todoResults(
+            query: "",
+            in: entries,
+            limit: KnotFindController.maxSearchResults
+        )
+
+        let firstRecentPath = resultsRecent.first?.relativePath
+        let firstRecentEntry = firstRecentPath.flatMap { path in
+            entries.first(where: { $0.relativePath == path })
+        }
+        let sampleEditState: KnotFindController.EditState? = firstRecentEntry.map { entry in
+            KnotFindController.EditState(
+                relativePath: entry.relativePath,
+                originalTitle: entry.note.title,
+                originalBody: entry.note.body,
+                title: entry.note.title + "（已改）",
+                body: entry.note.body + "\n- [ ] 确认诊所停车位置 📅 2026-12-23"
+            )
+        }
 
         return [
             FindSampleCase(
@@ -657,24 +763,75 @@ enum KnotDebugGallery {
                 slug: "find-results",
                 query: "洗牙",
                 selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
                 results: resultsDental,
-                selectedIndex: 0
+                selectedIndex: 0,
+                editState: nil,
+                pendingDeletePath: nil
             ),
             FindSampleCase(
                 index: 11,
                 slug: "find-recent",
                 query: "",
                 selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
                 results: resultsRecent,
-                selectedIndex: 0
+                selectedIndex: 0,
+                editState: nil,
+                pendingDeletePath: nil
             ),
             FindSampleCase(
                 index: 12,
                 slug: "find-empty",
                 query: "8000 端口",
                 selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
                 results: resultsEmpty,
-                selectedIndex: 0
+                selectedIndex: 0,
+                editState: nil,
+                pendingDeletePath: nil
+            ),
+            // KNOT-HOOK: To-Do view (overdue, due today, no due date; preview shows checked + unchecked)
+            FindSampleCase(
+                index: 13,
+                slug: "find-todos",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: true,
+                debugTodayString: "2026-12-16",
+                results: resultsTodos,
+                selectedIndex: 0,
+                editState: nil,
+                pendingDeletePath: nil
+            ),
+            // KNOT-HOOK: Find inline editor with unsaved changes
+            FindSampleCase(
+                index: 14,
+                slug: "find-editing",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
+                results: resultsRecent,
+                selectedIndex: 0,
+                editState: sampleEditState,
+                pendingDeletePath: nil
+            ),
+            // KNOT-HOOK: Find footer delete confirmation bar
+            FindSampleCase(
+                index: 15,
+                slug: "find-delete-confirm",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
+                results: resultsRecent,
+                selectedIndex: 0,
+                editState: nil,
+                pendingDeletePath: firstRecentPath
             ),
         ]
     }

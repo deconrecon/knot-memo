@@ -158,6 +158,10 @@ struct KnotSettingsView: View {
             }
         }
         .frame(width: Self.windowWidth)
+        // KNOT-HOOK: keep content pinned to the top while the window animates its height. minHeight 0
+        // stops the frame from growing to the content: when a taller tab appears before the window has
+        // grown, the content must overflow at the bottom instead of being centred (clipped top and bottom).
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(theme.settingsWindowBg)
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.knotTheme, theme)

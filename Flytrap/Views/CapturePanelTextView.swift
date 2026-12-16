@@ -1,6 +1,29 @@
 import SwiftUI
 import AppKit
 
+/// KNOT-HOOK: scroll view that keeps its text view's frame at the top-left origin. When SwiftUI
+/// resized the scroll view after the text view had sized itself (e.g. the note editor growing to
+/// its fixed height), the text view kept a stale negative origin (measured: y = -173), so the
+/// first lines sat above the visible area and the editor looked empty or "jumped to the end".
+final class KnotTextScrollView: NSScrollView {
+    override func tile() {
+        super.tile()
+        guard let documentView else { return }
+        if documentView.frame.origin != .zero {
+            documentView.setFrameOrigin(.zero)
+        }
+        if let textView = documentView as? NSTextView {
+            let clipHeight = contentView.bounds.height
+            if abs(textView.minSize.height - clipHeight) > 0.5 {
+                textView.minSize = NSSize(width: 0, height: clipHeight)
+            }
+            if textView.frame.height < clipHeight {
+                textView.setFrameSize(NSSize(width: textView.frame.width, height: clipHeight))
+            }
+        }
+    }
+}
+
 /// NSTextView subclass that handles Cmd+key equivalents directly.
 /// In an NSPanel-based menu bar app, the standard key equivalent dispatch
 /// (NSApp → menu bar → responder chain) is broken because the app is not
@@ -8,6 +31,15 @@ import AppKit
 /// text view handles Cmd+A/C/V/X/Z before the event can be swallowed by
 /// the NSHostingView layer above.
 final class EditableTextView: NSTextView {
+    // KNOT-HOOK: per-editor undo manager so undo actions are released with this text view instead of leaking into the panel
+    private let ownUndoManager = UndoManager()
+
+    override var undoManager: UndoManager? { ownUndoManager }
+
+    func clearUndoHistory() {
+        ownUndoManager.removeAllActions()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown,
               event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command),
@@ -22,9 +54,13 @@ final class EditableTextView: NSTextView {
         case "x": cut(nil); return true
         case "z":
             if event.modifierFlags.contains(.shift) {
-                undoManager?.redo()
+                if ownUndoManager.canRedo {
+                    ownUndoManager.redo()
+                }
             } else {
-                undoManager?.undo()
+                if ownUndoManager.canUndo {
+                    ownUndoManager.undo()
+                }
             }
             return true
         default:
@@ -91,6 +127,11 @@ struct CapturePanelTextView: NSViewRepresentable {
     var placeholderColor: NSColor = .placeholderTextColor
     var layoutRevision: Int = 0
     var onLayoutInvalidated: (() -> Void)? = nil
+    /// KNOT-HOOK: put the caret at the start and show the first line (editing an existing note)
+    var startsAtTop: Bool = false
+
+    // KNOT-HOOK: diagnostic counter tracking how many times makeNSView has been invoked
+    static var makeNSViewCount: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -111,6 +152,7 @@ struct CapturePanelTextView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
+        Self.makeNSViewCount += 1 // KNOT-HOOK
         let textView = EditableTextView()
         textView.delegate = context.coordinator
         // KNOT-HOOK: system font with configurable size, line height, text color, and accent cursor
@@ -137,9 +179,17 @@ struct CapturePanelTextView: NSViewRepresentable {
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.string = text
+        if startsAtTop {
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+        }
         applyAttributesToStorage(in: textView)
+        context.coordinator.lastAppliedStyle = Coordinator.TextStyle(
+            fontSize: fontSize,
+            lineHeightMultiple: lineHeightMultiple,
+            textColor: textColor
+        )
 
-        let scrollView = NSScrollView()
+        let scrollView = KnotTextScrollView() // KNOT-HOOK: keeps the text view anchored at the top
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
@@ -155,19 +205,39 @@ struct CapturePanelTextView: NSViewRepresentable {
         return scrollView
     }
 
+    // KNOT-HOOK: clear the editor's undo stack when SwiftUI dismantles this view
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        if let editable = scrollView.documentView as? EditableTextView {
+            editable.clearUndoHistory()
+        } else if let textView = scrollView.documentView as? NSTextView {
+            textView.undoManager?.removeAllActions()
+        }
+        coordinator.textView = nil
+    }
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? NSTextView else { return }
 
-        // KNOT-HOOK: live-update font, colors, and cursor when theme or appearance changes
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
-        if textView.font != font {
-            textView.font = font
+        // KNOT-HOOK: live-update typography/colors only when parameters actually changed
+        let currentStyle = Coordinator.TextStyle(
+            fontSize: fontSize,
+            lineHeightMultiple: lineHeightMultiple,
+            textColor: textColor
+        )
+        let styleChanged = context.coordinator.lastAppliedStyle != currentStyle
+        if styleChanged {
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+            if textView.font != font {
+                textView.font = font
+            }
+            textView.textColor = textColor
+            textView.defaultParagraphStyle = makeParagraphStyle()
+            textView.typingAttributes = makeAttributes()
         }
-        textView.textColor = textColor
-        textView.insertionPointColor = insertionPointColor
-        textView.defaultParagraphStyle = makeParagraphStyle()
-        textView.typingAttributes = makeAttributes()
+        if textView.insertionPointColor != insertionPointColor {
+            textView.insertionPointColor = insertionPointColor
+        }
         if let editable = textView as? EditableTextView {
             let newPlaceholder = makePlaceholder()
             if editable.placeholderAttributedString != newPlaceholder {
@@ -176,9 +246,18 @@ struct CapturePanelTextView: NSViewRepresentable {
         }
 
         if !textView.hasMarkedText() {
-            if textView.string != text {
+            var didReplaceString = false
+            // KNOT-HOOK: only overwrite string for external updates (not values just synced from textDidChange)
+            let isEchoFromTextDidChange = (context.coordinator.lastSentText == text)
+            if textView.string != text && !isEchoFromTextDidChange {
+                if let editable = textView as? EditableTextView {
+                    editable.clearUndoHistory()
+                } else {
+                    textView.undoManager?.removeAllActions()
+                }
                 let selectedRanges = textView.selectedRanges
                 textView.string = text
+                didReplaceString = true
                 let length = (text as NSString).length
                 let clampedRanges = selectedRanges.map { rangeValue -> NSValue in
                     let r = rangeValue.rangeValue
@@ -190,7 +269,13 @@ struct CapturePanelTextView: NSViewRepresentable {
                     textView.selectedRanges = clampedRanges
                 }
             }
-            applyAttributesToStorage(in: textView)
+            if textView.string == text {
+                context.coordinator.lastSentText = nil
+            }
+            if didReplaceString || styleChanged {
+                applyAttributesToStorage(in: textView)
+                context.coordinator.lastAppliedStyle = currentStyle
+            }
         }
     }
 
@@ -230,11 +315,47 @@ struct CapturePanelTextView: NSViewRepresentable {
         if scrollView.hasVerticalScroller != needsScroll {
             scrollView.hasVerticalScroller = needsScroll
         }
-        // KNOT-HOOK: if the text view scrolled while it was briefly too short (e.g. marked text
-        // wrapped before the height caught up), bring the first line back once everything fits.
-        if !needsScroll, scrollView.contentView.bounds.origin.y != 0 {
+        // KNOT-HOOK: one-shot startsAtTop after initial sizing, plus clip-bounds clamping & caret visibility when scrollable
+        if startsAtTop && !context.coordinator.hasAppliedInitialScrollToTop {
+            context.coordinator.hasAppliedInitialScrollToTop = true
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
+            DispatchQueue.main.async { [weak scrollView, weak textView] in
+                guard let scrollView, let textView else { return }
+                textView.setSelectedRange(NSRange(location: 0, length: 0))
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        } else if !needsScroll {
+            if scrollView.contentView.bounds.origin.y != 0 {
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        } else {
+            let clipView = scrollView.contentView
+            let constrained = clipView.constrainBoundsRect(clipView.bounds)
+            if constrained.origin != clipView.bounds.origin {
+                clipView.scroll(to: constrained.origin)
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            if clipView.bounds.height > 1 {
+                textView.scrollRangeToVisible(textView.selectedRange())
+            }
+            if abs(clipView.bounds.height - clampedHeight) > 0.5 {
+                DispatchQueue.main.async { [weak scrollView, weak textView] in
+                    guard let scrollView, let textView else { return }
+                    let clipView = scrollView.contentView
+                    let constrained = clipView.constrainBoundsRect(clipView.bounds)
+                    if constrained.origin != clipView.bounds.origin {
+                        clipView.scroll(to: constrained.origin)
+                        scrollView.reflectScrolledClipView(clipView)
+                    }
+                    if clipView.bounds.height > 1 {
+                        textView.scrollRangeToVisible(textView.selectedRange())
+                    }
+                }
+            }
         }
         return CGSize(width: targetWidth, height: clampedHeight)
     }
@@ -253,8 +374,18 @@ struct CapturePanelTextView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
+        // KNOT-HOOK: cached typography/color parameters to avoid re-applying storage attributes on every keystroke
+        struct TextStyle: Equatable {
+            let fontSize: CGFloat
+            let lineHeightMultiple: CGFloat
+            let textColor: NSColor
+        }
+
         var parent: CapturePanelTextView
         weak var textView: NSTextView?
+        var lastAppliedStyle: TextStyle? = nil // KNOT-HOOK
+        var lastSentText: String? = nil // KNOT-HOOK
+        var hasAppliedInitialScrollToTop: Bool = false // KNOT-HOOK
 
         init(_ parent: CapturePanelTextView) {
             self.parent = parent
@@ -262,7 +393,9 @@ struct CapturePanelTextView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
-            parent.text = textView.string
+            let current = textView.string
+            lastSentText = current // KNOT-HOOK
+            parent.text = current
             textView.enclosingScrollView?.invalidateIntrinsicContentSize()
         }
 

@@ -727,26 +727,30 @@ struct KnotSettingsView: View {
             )
         }
 
-        // MCP command group
+        // MCP setup instructions group
         KnotSettingsGroup(title: settings.t(.settingsSectionMCP)) {
             let mcpPath = resolvedMCPCommandPath
             KnotSettingsRow(
                 title: settings.t(.settingsMCPCommand),
                 subtitle: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        KnotSettingsRowSubtitle(text: settings.t(.settingsMCPCommandHint))
+
                         if let mcpPath {
-                            Text(verbatim: mcpPath)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(theme.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            let promptText = MCPSetupPrompt.text(
+                                commandPath: mcpPath,
+                                language: settings.resolvedLanguage
+                            )
+                            Text(verbatim: promptText)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.text2)
+                                .lineLimit(3)
+                                .truncationMode(.tail)
                         } else {
                             Text(settings.t(.settingsMCPNotInBuild))
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text2)
                         }
-
-                        KnotSettingsRowSubtitle(text: settings.t(.settingsMCPCommandHint))
                     }
                 },
                 control: {
@@ -1000,9 +1004,13 @@ struct KnotSettingsView: View {
 
     private func copyMCPCommand() {
         guard let mcpPath = resolvedMCPCommandPath else { return }
+        let promptText = MCPSetupPrompt.text(
+            commandPath: mcpPath,
+            language: settings.resolvedLanguage
+        )
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(mcpPath, forType: .string)
+        pasteboard.setString(promptText, forType: .string)
 
         mcpCopied = true
         mcpCopyResetTask?.cancel()

@@ -163,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.updateStatusItemIcon()
             self.settingsWindow?.title = self.knotSettings.t(.settingsTitle)
+            self.installMainMenu()
         }
         knotSettings.onHotkeySettingsChanged = { [weak self] in
             guard let self else { return }
@@ -186,17 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.transcriptionService.stopListening()
         }
 
-        // Add Edit menu so copy/paste/cut work in text fields
-        let mainMenu = NSMenu()
-        let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
-        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
-        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
-        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
-        editMenuItem.submenu = editMenu
-        mainMenu.addItem(editMenuItem)
-        NSApp.mainMenu = mainMenu
+        // KNOT-HOOK: install localized App, Edit, and Window menus
+        installMainMenu()
 
         hotkeyManager.onTogglePanel = { [weak self] in
             self?.togglePanelInMode(.vault)
@@ -404,6 +396,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self else { return }
                 self.openSettings(tab: .general)
+                // KNOT-HOOK (debug): dump the main menu structure so it can be checked without UI scripting
+                if let mainMenu = NSApp.mainMenu {
+                    var lines: [String] = []
+                    for top in mainMenu.items {
+                        let items = top.submenu?.items.map { item -> String in
+                            if item.isSeparatorItem { return "—" }
+                            let mods = item.keyEquivalentModifierMask
+                            let key = item.keyEquivalent.isEmpty ? "" : " [\(mods.contains(.option) ? "⌥" : "")\(mods.contains(.shift) ? "⇧" : "")⌘\(item.keyEquivalent)]"
+                            return item.title + key
+                        } ?? []
+                        lines.append("[KNOT-MENU-DEBUG] \(top.submenu?.title ?? top.title): " + items.joined(separator: " | "))
+                    }
+                    try? FileHandle.standardError.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+                }
                 // KNOT-HOOK (debug): KNOT_DEBUG_SETTINGS_ORDER=reverse walks the tabs right to left
                 let debugTabs = ProcessInfo.processInfo.environment["KNOT_DEBUG_SETTINGS_ORDER"] == "reverse"
                     ? Array(KnotSettingsTab.allCases.reversed())
@@ -1156,6 +1162,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // KNOT-HOOK: build localized main menu (App, Edit, Window) for settings and standard macOS actions
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        // 1. Application menu (macOS replaces the first menu bar item title with the app name)
+        let appMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let appMenu = NSMenu(title: knotSettings.t(.appName))
+
+        let aboutItem = NSMenuItem(
+            title: knotSettings.t(.menuAbout),
+            action: #selector(showAboutPanel),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
+        appMenu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(
+            title: knotSettings.t(.menuSettings),
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+
+        let hideItem = NSMenuItem(
+            title: knotSettings.t(.menuHide),
+            action: #selector(NSApplication.hide(_:)),
+            keyEquivalent: "h"
+        )
+        hideItem.target = NSApp
+        appMenu.addItem(hideItem)
+
+        let hideOthersItem = NSMenuItem(
+            title: knotSettings.t(.menuHideOthers),
+            action: #selector(NSApplication.hideOtherApplications(_:)),
+            keyEquivalent: "h"
+        )
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        hideOthersItem.target = NSApp
+        appMenu.addItem(hideOthersItem)
+
+        let showAllItem = NSMenuItem(
+            title: knotSettings.t(.menuShowAll),
+            action: #selector(NSApplication.unhideAllApplications(_:)),
+            keyEquivalent: ""
+        )
+        showAllItem.target = NSApp
+        appMenu.addItem(showAllItem)
+        appMenu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: knotSettings.t(.menuQuit),
+            action: #selector(quit),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // 2. Edit menu
+        let editTitle = knotSettings.t(.findActionEdit)
+        let editMenuItem = NSMenuItem(title: editTitle, action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: editTitle)
+        editMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuUndo),
+            action: Selector(("undo:")),
+            keyEquivalent: "z"
+        ))
+        let redoItem = NSMenuItem(
+            title: knotSettings.t(.menuRedo),
+            action: Selector(("redo:")),
+            keyEquivalent: "z"
+        )
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuCut),
+            action: #selector(NSText.cut(_:)),
+            keyEquivalent: "x"
+        ))
+        editMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuCopy),
+            action: #selector(NSText.copy(_:)),
+            keyEquivalent: "c"
+        ))
+        editMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuPaste),
+            action: #selector(NSText.paste(_:)),
+            keyEquivalent: "v"
+        ))
+        editMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuSelectAll),
+            action: #selector(NSText.selectAll(_:)),
+            keyEquivalent: "a"
+        ))
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // 3. Window menu
+        let windowTitle = knotSettings.t(.menuWindow)
+        let windowMenuItem = NSMenuItem(title: windowTitle, action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: windowTitle)
+        windowMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuMinimize),
+            action: #selector(NSWindow.performMiniaturize(_:)),
+            keyEquivalent: "m"
+        ))
+        windowMenu.addItem(NSMenuItem(
+            title: knotSettings.t(.menuClose),
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        ))
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func showAboutPanel() {
+        NSApp.activate(ignoringOtherApps: true)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .center
+
+        let credits = NSMutableAttributedString(
+            string: knotSettings.t(.aboutCredits) + "\n",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+
+        let urlString = "https://github.com/deconrecon/knot-memo"
+        var linkAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .paragraphStyle: paragraphStyle,
+        ]
+        if let url = URL(string: urlString) {
+            linkAttributes[.link] = url
+        }
+        credits.append(NSAttributedString(string: urlString, attributes: linkAttributes))
+
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+
     // KNOT-HOOK: ObjC selector bridge for menu item -> openSettings(tab:)
     @objc private func openSettingsFromMenu() {
         openSettings(tab: nil)
@@ -1166,6 +1323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isPanelVisible && !appState.isPanelPinned { // KNOT-HOOK: dismiss panel before opening or activating Settings unless pinned
             hidePanel()
         }
+        installMainMenu() // KNOT-HOOK: refresh menu titles if interface language changed
         let resolvedTab = resolveSettingsTab(explicitTab: tab)
 
         if let settingsWindow = settingsWindow {

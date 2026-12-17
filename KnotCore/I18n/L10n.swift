@@ -291,8 +291,8 @@ public enum L10n: String, CaseIterable, Sendable {
     case settingsRebuildIndexHint = "INDEX.md 或 AGENTS.md 不对时用"
     case settingsLegacyAgentMode = "上游 Agent 模式"
     case settingsSectionMCP = "给其他 Agent 用（MCP）"
-    case settingsMCPCommand = "命令"
-    case settingsMCPCommandHint = "在 Claude Code 等工具里添加这条命令，它们就能读写结绳"
+    case settingsMCPCommand = "接入说明"
+    case settingsMCPCommandHint = "复制后发给 Claude Code、Codex 等 Agent，它会帮你把结绳接上"
     case settingsMCPNotInBuild = "当前构建里没有 knot-mcp"
     case settingsCopy = "复制"
     case settingsCopied = "已复制"
@@ -354,6 +354,22 @@ public enum L10n: String, CaseIterable, Sendable {
     case findSupplementMergedToast = "AI 已整合补充，检查后 ⌘S 保存"
     case findSupplementAppendedToast = "已追加"
     case findSupplementAppendedIndexFailedToast = "已追加，但索引更新失败"
+
+    // Main application menu (C10)
+    case menuAbout = "关于结绳"
+    case aboutCredits = "基于 Flytrap（MIT 许可）开发"
+    case menuHide = "隐藏结绳"
+    case menuHideOthers = "隐藏其他"
+    case menuShowAll = "全部显示"
+    case menuUndo = "撤销"
+    case menuRedo = "重做"
+    case menuCut = "剪切"
+    case menuCopy = "拷贝"
+    case menuPaste = "粘贴"
+    case menuSelectAll = "全选"
+    case menuWindow = "窗口"
+    case menuMinimize = "最小化"
+    case menuClose = "关闭"
 
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
@@ -587,8 +603,8 @@ public enum L10n: String, CaseIterable, Sendable {
         case .settingsRebuildIndexHint: return "Use when INDEX.md or AGENTS.md is out of sync"
         case .settingsLegacyAgentMode: return "Legacy Agent Mode"
         case .settingsSectionMCP: return "For Other Agents (MCP)"
-        case .settingsMCPCommand: return "Command"
-        case .settingsMCPCommandHint: return "Add this command in Claude Code or other tools so they can read and write Knot"
+        case .settingsMCPCommand: return "Setup instructions"
+        case .settingsMCPCommandHint: return "Copy and send this to Claude Code, Codex or another agent; it will connect Knot for you"
         case .settingsMCPNotInBuild: return "knot-mcp is not included in this build"
         case .settingsCopy: return "Copy"
         case .settingsCopied: return "Copied"
@@ -646,6 +662,21 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findSupplementMergedToast: return "AI merged your supplement — review and press ⌘S to save"
         case .findSupplementAppendedToast: return "Appended"
         case .findSupplementAppendedIndexFailedToast: return "Appended, but failed to update index"
+
+        case .menuAbout: return "About Knot"
+        case .aboutCredits: return "Based on Flytrap (MIT License)"
+        case .menuHide: return "Hide Knot"
+        case .menuHideOthers: return "Hide Others"
+        case .menuShowAll: return "Show All"
+        case .menuUndo: return "Undo"
+        case .menuRedo: return "Redo"
+        case .menuCut: return "Cut"
+        case .menuCopy: return "Copy"
+        case .menuPaste: return "Paste"
+        case .menuSelectAll: return "Select All"
+        case .menuWindow: return "Window"
+        case .menuMinimize: return "Minimize"
+        case .menuClose: return "Close"
         }
     }
 

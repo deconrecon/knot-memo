@@ -19,10 +19,31 @@ final class KnotFindController: ObservableObject {
         let originalBody: String
         var title: String
         var body: String
+        var summaryOverride: String? = nil
 
         var hasChanges: Bool {
-            title != originalTitle || body != originalBody
+            title != originalTitle || body != originalBody || summaryOverride != nil
         }
+    }
+
+    // KNOT-HOOK: Find supplement state persisted on the controller across panel hide/show
+    struct SupplementState: Equatable {
+        let relativePath: String
+        let originalTitle: String
+        let originalBody: String
+        let originalStatus: MemoryStatus
+        var input: String
+        var isWorking: Bool = false
+
+        var hasInput: Bool {
+            !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    // KNOT-HOOK: outcome reported to KNOT_DEBUG_SUPPLEMENT_FLOW
+    enum SupplementDebugOutcome {
+        case merged(String)
+        case failed(String)
     }
 
     // KNOT-HOOK: summary of open checkboxes for a memory row in To-Do view
@@ -79,6 +100,7 @@ final class KnotFindController: ObservableObject {
     }
     @Published private(set) var pendingDeletePath: String? = nil
     @Published var editState: EditState? = nil // KNOT-HOOK
+    @Published var supplementState: SupplementState? = nil // KNOT-HOOK
     @Published private(set) var snapshot: [StoredMemoryEntry] = []
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var hasLoadedSnapshot: Bool = false
@@ -88,27 +110,36 @@ final class KnotFindController: ObservableObject {
 
     @Published private(set) var searchFocusSignal: Int = 0
     @Published private(set) var editFocusSignal: Int = 0 // KNOT-HOOK
+    @Published private(set) var supplementFocusSignal: Int = 0 // KNOT-HOOK
     private(set) var shouldSelectAllOnFocus: Bool = false
 
     let settingsStore: KnotSettingsStore
+    private let llmClient: OpenAICompatibleClient
 
     /// Called after leaving Find mode; Bool indicates whether composing cursor should move to the end.
     var onDidLeave: ((Bool) -> Void)?
-    /// KNOT-HOOK: called after exiting inline editing (save, cancel, or discard) so the panel can clear its shared undo manager
+    /// KNOT-HOOK: called after exiting inline editing or supplement mode so the panel can clear its shared undo manager
     var onDidEndEditing: (() -> Void)?
     /// Called when the user triggers "Save query as new memory" from an empty search result.
     var onCreateNoteFromQuery: ((String) -> Void)?
+    /// KNOT-HOOK: optional debug hook invoked when an AI supplement request completes or fails
+    var onDebugSupplementAIOutcome: ((SupplementDebugOutcome) -> Void)?
 
     private var snapshotByRelativePath: [String: StoredMemoryEntry] = [:]
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: Int = 0
     private var searchTask: Task<Void, Never>?
     private var searchGeneration: Int = 0
+    private var supplementTask: Task<Void, Never>?
+    private var supplementRequestID: Int = 0
     private var toastTimer: Timer?
     private var pendingDiscardEditConfirmation: Bool = false
     private var pendingDiscardEditTimer: Timer?
+    private var pendingDiscardSupplementConfirmation: Bool = false
+    private var pendingDiscardSupplementTimer: Timer?
     private var isDeleting: Bool = false
     private var isSavingEdit: Bool = false
+    private var isAppendingSupplement: Bool = false
     private var togglingPaths: Set<String> = []
     private var preferredIndexAfterReload: Int? = nil
     private var preferredSelectionPathAfterReload: String? = nil
@@ -117,8 +148,13 @@ final class KnotFindController: ObservableObject {
     private var isMutatingFilter: Bool = false
     private var debugTodayString: String? = nil
 
-    init(settingsStore: KnotSettingsStore = .shared, observeSettings: Bool = true) {
+    init(
+        settingsStore: KnotSettingsStore = .shared,
+        llmClient: OpenAICompatibleClient = OpenAICompatibleClient(),
+        observeSettings: Bool = true
+    ) {
         self.settingsStore = settingsStore
+        self.llmClient = llmClient
         if observeSettings {
             rootDirectoryObserver = settingsStore.$config
                 .map(\.rootDirectoryPath)
@@ -150,6 +186,15 @@ final class KnotFindController: ObservableObject {
 
     var isEditing: Bool {
         editState != nil
+    }
+
+    var isSupplementing: Bool {
+        supplementState != nil
+    }
+
+    /// True while editing or supplementing a memory (blocks navigation, filtering, deletion, task toggling, and leaving Find).
+    var isBusyWithNote: Bool {
+        isEditing || isSupplementing
     }
 
     var hasUnsavedEdits: Bool {
@@ -216,6 +261,8 @@ final class KnotFindController: ObservableObject {
         isActive = true
         if isEditing {
             requestEditFocus()
+        } else if isSupplementing {
+            requestSupplementFocus()
         } else {
             requestSearchFocus(selectAll: true)
             if !snapshot.isEmpty && results.isEmpty {
@@ -226,7 +273,7 @@ final class KnotFindController: ObservableObject {
     }
 
     func leave() {
-        guard isActive else { return }
+        guard isActive, !isBusyWithNote else { return }
         searchTask?.cancel()
         searchTask = nil
         cancelPendingDelete()
@@ -244,6 +291,10 @@ final class KnotFindController: ObservableObject {
         editFocusSignal &+= 1
     }
 
+    func requestSupplementFocus() {
+        supplementFocusSignal &+= 1
+    }
+
     func ensureSnapshotLoadedIfNeeded() {
         if !hasLoadedSnapshot && !isLoading {
             reloadSnapshot()
@@ -253,6 +304,7 @@ final class KnotFindController: ObservableObject {
     // MARK: - Selection & Filtering
 
     func selectCategory(_ category: String?) {
+        guard !isBusyWithNote else { return }
         let needsUpdate = (selectedCategory != category) || showsTodosOnly
         guard needsUpdate else { return }
         isMutatingFilter = true
@@ -267,7 +319,7 @@ final class KnotFindController: ObservableObject {
 
     // KNOT-HOOK: enable To-Do filter and clear category filter
     func selectTodos() {
-        guard !showsTodosOnly else { return }
+        guard !isBusyWithNote, !showsTodosOnly else { return }
         isMutatingFilter = true
         selectedCategory = nil
         showsTodosOnly = true
@@ -279,12 +331,12 @@ final class KnotFindController: ObservableObject {
     }
 
     func select(index: Int) {
-        guard results.indices.contains(index) else { return }
+        guard !isBusyWithNote, results.indices.contains(index) else { return }
         selectedIndex = index
     }
 
     func moveSelection(delta: Int) {
-        guard !results.isEmpty else { return }
+        guard !isBusyWithNote, !results.isEmpty else { return }
         let next = min(max(selectedIndex + delta, 0), results.count - 1)
         selectedIndex = next
     }
@@ -314,7 +366,7 @@ final class KnotFindController: ObservableObject {
 
     // KNOT-HOOK: toggle one checkbox in preview and replace the snapshot entry in place without re-searching
     func toggleTask(_ task: MemoryTask, in relativePath: String) {
-        guard !isEditing, !togglingPaths.contains(relativePath) else { return }
+        guard !isBusyWithNote, !togglingPaths.contains(relativePath) else { return }
         guard let entry = snapshotByRelativePath[relativePath] else { return }
         guard let rootURL = settingsStore.rootDirectoryURL else {
             showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
@@ -377,7 +429,7 @@ final class KnotFindController: ObservableObject {
     // MARK: - Inline Editing (KNOT-HOOK)
 
     func beginEditingSelected() {
-        guard !isEditing, let entry = selectedEntry else { return }
+        guard !isBusyWithNote, let entry = selectedEntry else { return }
         cancelPendingDelete()
         clearPendingDiscardEditConfirmation(clearHintToast: false)
         clearToast()
@@ -449,6 +501,7 @@ final class KnotFindController: ObservableObject {
                         expectedBody: state.originalBody,
                         newTitle: state.title,
                         newBody: state.body,
+                        newSummary: state.summaryOverride,
                         taxonomy: taxonomySnapshot,
                         language: languageSnapshot
                     )
@@ -494,10 +547,280 @@ final class KnotFindController: ObservableObject {
         }
     }
 
+    // MARK: - Supplement Memory (KNOT-HOOK)
+
+    func beginSupplementSelected() {
+        guard !isBusyWithNote, let entry = selectedEntry else { return }
+        cancelPendingDelete()
+        clearPendingDiscardSupplementConfirmation(clearHintToast: false)
+        clearToast()
+        supplementState = SupplementState(
+            relativePath: entry.relativePath,
+            originalTitle: entry.note.title,
+            originalBody: entry.note.body,
+            originalStatus: entry.note.status,
+            input: "",
+            isWorking: false
+        )
+        requestSupplementFocus()
+    }
+
+    func updateSupplementInput(_ newInput: String) {
+        guard var current = supplementState, !current.isWorking, current.input != newInput else { return }
+        current.input = newInput
+        supplementState = current
+        clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+    }
+
+    func handleSupplementEscape() {
+        guard var state = supplementState else { return }
+        if state.isWorking {
+            supplementRequestID &+= 1
+            supplementTask?.cancel()
+            supplementTask = nil
+            state.isWorking = false
+            supplementState = state
+            clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+            requestSupplementFocus()
+            return
+        }
+        if !state.hasInput || pendingDiscardSupplementConfirmation {
+            cancelSupplement()
+            return
+        }
+        pendingDiscardSupplementConfirmation = true
+        showToast(settingsStore.t(.findSupplementDiscardConfirmHint), isError: false, duration: 3.0)
+        pendingDiscardSupplementTimer?.invalidate()
+        pendingDiscardSupplementTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+            }
+        }
+    }
+
+    func cancelSupplement() {
+        supplementRequestID &+= 1
+        supplementTask?.cancel()
+        supplementTask = nil
+        clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+        supplementState = nil
+        onDidEndEditing?() // KNOT-HOOK
+        requestSearchFocus(selectAll: false)
+    }
+
+    func submitSupplementToAI() {
+        guard !isAppendingSupplement, var state = supplementState, !state.isWorking else { return }
+        guard state.hasInput else {
+            let msg = settingsStore.t(.errorEmptyInput)
+            showToast(msg, isError: true)
+            onDebugSupplementAIOutcome?(.failed(msg))
+            return
+        }
+        if settingsStore.config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let msg = settingsStore.t(.errorMissingBaseURL)
+            showToast(msg, isError: true)
+            onDebugSupplementAIOutcome?(.failed(msg))
+            return
+        }
+        if settingsStore.config.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let msg = settingsStore.t(.errorMissingModelName)
+            showToast(msg, isError: true)
+            onDebugSupplementAIOutcome?(.failed(msg))
+            return
+        }
+
+        clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+        clearToast()
+        state.isWorking = true
+        supplementState = state
+
+        supplementRequestID &+= 1
+        let requestID = supplementRequestID
+        supplementTask?.cancel()
+
+        let configSnapshot = settingsStore.config
+        let apiKeySnapshot = settingsStore.apiKey
+        let languageSnapshot = settingsStore.resolvedLanguage
+        let client = llmClient
+        let now = Date()
+        let timeZone = TimeZone.current
+        let originalTitle = state.originalTitle
+        let mainBody = MemorySupplement.split(body: state.originalBody).main
+        let supplementText = state.input
+
+        // Intentionally detached from view lifecycle so hiding the panel keeps the request running.
+        supplementTask = Task { [weak self] in
+            do {
+                let result = try await client.completeSupplement(
+                    title: originalTitle,
+                    currentMainBody: mainBody,
+                    supplement: supplementText,
+                    currentDate: now,
+                    timeZone: timeZone,
+                    config: configSnapshot,
+                    apiKey: apiKeySnapshot.isEmpty ? nil : apiKeySnapshot
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.supplementRequestID == requestID,
+                          let current = self.supplementState else {
+                        return
+                    }
+                    self.supplementTask = nil
+                    let mergedBody = MemorySupplement.mergeAI(
+                        originalBody: current.originalBody,
+                        aiMainBody: result.body,
+                        supplement: current.input,
+                        date: now,
+                        timeZone: timeZone,
+                        language: languageSnapshot,
+                        originalStatus: current.originalStatus
+                    )
+                    let trimmedSummary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let summaryOverride: String? = trimmedSummary.isEmpty ? nil : trimmedSummary
+
+                    self.supplementState = nil
+                    self.onDidEndEditing?() // KNOT-HOOK
+                    self.editState = EditState(
+                        relativePath: current.relativePath,
+                        originalTitle: current.originalTitle,
+                        originalBody: current.originalBody,
+                        title: current.originalTitle,
+                        body: mergedBody,
+                        summaryOverride: summaryOverride
+                    )
+                    self.showToast(
+                        self.settingsStore.t(.findSupplementMergedToast),
+                        isError: false,
+                        duration: 4.0
+                    )
+                    self.requestEditFocus()
+                    self.onDebugSupplementAIOutcome?(.merged(mergedBody))
+                }
+            } catch is CancellationError {
+                return
+            } catch let error as LLMError where error == .cancelled {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.supplementRequestID == requestID else { return }
+                    self.supplementTask = nil
+                    if var current = self.supplementState {
+                        current.isWorking = false
+                        self.supplementState = current
+                    }
+                    let message = self.supplementErrorMessage(for: error)
+                    self.showToast(message, isError: true)
+                    self.requestSupplementFocus()
+                    self.onDebugSupplementAIOutcome?(.failed(message))
+                }
+            }
+        }
+    }
+
+    func appendSupplementVerbatim() {
+        guard !isAppendingSupplement, let state = supplementState, !state.isWorking else { return }
+        guard state.hasInput else {
+            showToast(settingsStore.t(.errorEmptyInput), isError: true)
+            return
+        }
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+
+        clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+        let taxonomySnapshot = settingsStore.taxonomy
+        let languageSnapshot = settingsStore.resolvedLanguage
+        let appendedBody = MemorySupplement.appendVerbatim(
+            originalBody: state.originalBody,
+            supplement: state.input,
+            date: Date(),
+            timeZone: .current,
+            language: languageSnapshot
+        )
+        isAppendingSupplement = true
+
+        Task { [weak self] in
+            let outcome: Result<UpdateMemoryResult, Error> = await Task.detached(priority: .userInitiated) {
+                let store = MemoryStore(rootDirectory: rootURL)
+                return Result {
+                    try store.updateMemoryAndRebuildIndex(
+                        relativePath: state.relativePath,
+                        expectedBody: state.originalBody,
+                        newTitle: state.originalTitle,
+                        newBody: appendedBody,
+                        taxonomy: taxonomySnapshot,
+                        language: languageSnapshot
+                    )
+                }
+            }.value
+
+            guard let self else { return }
+            self.isAppendingSupplement = false
+
+            switch outcome {
+            case .success(let updateResult):
+                self.supplementState = nil
+                self.onDidEndEditing?() // KNOT-HOOK
+                self.preferredSelectionPathAfterReload = state.relativePath
+                if updateResult.indexError != nil {
+                    self.showToast(self.settingsStore.t(.findSupplementAppendedIndexFailedToast), isError: true)
+                } else {
+                    self.showToast(self.settingsStore.t(.findSupplementAppendedToast), isError: false)
+                }
+                self.reloadSnapshot()
+                self.requestSearchFocus(selectAll: false)
+
+            case .failure(let error):
+                if (error as? MemoryUpdateError) == .changedOnDisk {
+                    self.showToast(self.settingsStore.t(.findEditChangedOnDiskError), isError: true)
+                } else {
+                    self.showToast(
+                        self.settingsStore.tf(.errorSaveFailed, error.localizedDescription),
+                        isError: true
+                    )
+                }
+            }
+        }
+    }
+
+    private func supplementErrorMessage(for error: Error) -> String {
+        if let llmError = error as? LLMError {
+            switch llmError {
+            case .timeout:
+                return settingsStore.t(.errorNetworkTimeout)
+            case .httpError(let statusCode, _):
+                return settingsStore.tf(.errorHTTPStatus, statusCode)
+            case .invalidJSON, .emptyResponse:
+                return settingsStore.t(.errorInvalidModelResponse)
+            case .invalidBaseURL:
+                return settingsStore.t(.errorMissingBaseURL)
+            case .missingModel:
+                return settingsStore.t(.errorMissingModelName)
+            case .networkError, .emptyModelList, .cancelled:
+                return settingsStore.t(.errorModelUnavailable)
+            }
+        }
+        return settingsStore.t(.errorModelUnavailable)
+    }
+
+    private func clearPendingDiscardSupplementConfirmation(clearHintToast: Bool) {
+        pendingDiscardSupplementTimer?.invalidate()
+        pendingDiscardSupplementTimer = nil
+        let hadPending = pendingDiscardSupplementConfirmation
+        pendingDiscardSupplementConfirmation = false
+        if clearHintToast && hadPending && toastMessage == settingsStore.t(.findSupplementDiscardConfirmHint) {
+            clearToast()
+        }
+    }
+
     // MARK: - Deletion via Context Menu & Footer Confirmation (KNOT-HOOK)
 
     func beginDeleteConfirmation(for relativePath: String) {
-        guard !isDeleting, !isEditing else { return }
+        guard !isDeleting, !isBusyWithNote else { return }
         pendingDeletePath = relativePath
     }
 
@@ -808,6 +1131,7 @@ final class KnotFindController: ObservableObject {
         results: [MemorySearchResult] = [],
         selectedIndex: Int = 0,
         editState: EditState? = nil,
+        supplementState: SupplementState? = nil,
         pendingDeletePath: String? = nil,
         toastMessage: String? = nil,
         toastIsError: Bool = false
@@ -819,15 +1143,21 @@ final class KnotFindController: ObservableObject {
         loadTask = nil
         searchTask?.cancel()
         searchTask = nil
+        supplementTask?.cancel()
+        supplementTask = nil
         toastTimer?.invalidate()
         toastTimer = nil
         pendingDiscardEditTimer?.invalidate()
         pendingDiscardEditTimer = nil
         pendingDiscardEditConfirmation = false
+        pendingDiscardSupplementTimer?.invalidate()
+        pendingDiscardSupplementTimer = nil
+        pendingDiscardSupplementConfirmation = false
         preferredIndexAfterReload = nil
         preferredSelectionPathAfterReload = nil
         isDeleting = false
         isSavingEdit = false
+        isAppendingSupplement = false
         togglingPaths.removeAll()
 
         self.isActive = isActive
@@ -845,6 +1175,7 @@ final class KnotFindController: ObservableObject {
         self.results = results
         self.selectedIndex = results.indices.contains(selectedIndex) ? selectedIndex : 0
         self.editState = editState
+        self.supplementState = supplementState
         self.pendingDeletePath = pendingDeletePath
         self.isLoading = false
         self.hasLoadedSnapshot = true

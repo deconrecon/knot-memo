@@ -139,6 +139,7 @@ public enum L10n: String, CaseIterable, Sendable {
 
     // Markdown note & index headings
     case noteRawRecordHeading = "原始记录"
+    case noteSupplementLabel = "补充"
     case noteQuestionPrefix = "问："
     case noteAnswerPrefix = "答："
     case indexHeading = "记忆索引（INDEX）"
@@ -342,6 +343,18 @@ public enum L10n: String, CaseIterable, Sendable {
     case panelPinHelp = "置顶：点别处不收起"
     case panelUnpinHelp = "取消置顶"
 
+    // Supplement memory in Find mode (C8)
+    case findActionSupplementPlus = "＋ 补充"
+    case findActionSupplementEllipsis = "补充…"
+    case findSupplementPlaceholder = "补充或更正点什么，AI 会整合进这条记忆"
+    case findSupplementSubmitAI = "交给 AI 整合"
+    case findSupplementAppendDirect = "直接追加"
+    case findSupplementWorking = "AI 正在整合…"
+    case findSupplementDiscardConfirmHint = "再按一次 Esc 放弃补充"
+    case findSupplementMergedToast = "AI 已整合补充，检查后 ⌘S 保存"
+    case findSupplementAppendedToast = "已追加"
+    case findSupplementAppendedIndexFailedToast = "已追加，但索引更新失败"
+
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
         switch self {
@@ -427,6 +440,7 @@ public enum L10n: String, CaseIterable, Sendable {
         case .categoryInbox: return "Inbox"
 
         case .noteRawRecordHeading: return "Original Record"
+        case .noteSupplementLabel: return "Supplement"
         case .noteQuestionPrefix: return "Q: "
         case .noteAnswerPrefix: return "A: "
         case .indexHeading: return "Memory Index (INDEX)"
@@ -621,6 +635,17 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findEditChangedOnDiskError: return "File changed elsewhere and was not saved. Copy your changes and reopen"
         case .panelPinHelp: return "Pin: stay open when clicking outside"
         case .panelUnpinHelp: return "Unpin"
+
+        case .findActionSupplementPlus: return "+ Supplement"
+        case .findActionSupplementEllipsis: return "Supplement..."
+        case .findSupplementPlaceholder: return "Add or correct something; AI will merge it into this memory"
+        case .findSupplementSubmitAI: return "Merge with AI"
+        case .findSupplementAppendDirect: return "Append directly"
+        case .findSupplementWorking: return "AI is merging..."
+        case .findSupplementDiscardConfirmHint: return "Press Esc again to discard supplement"
+        case .findSupplementMergedToast: return "AI merged your supplement — review and press ⌘S to save"
+        case .findSupplementAppendedToast: return "Appended"
+        case .findSupplementAppendedIndexFailedToast: return "Appended, but failed to update index"
         }
     }
 

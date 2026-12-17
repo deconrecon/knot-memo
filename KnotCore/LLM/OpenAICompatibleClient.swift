@@ -113,6 +113,76 @@ public final class OpenAICompatibleClient: Sendable {
         }
     }
 
+    /// Calls `{baseURL}/chat/completions` to integrate a supplement into an existing memory body,
+    /// using at least 4096 `max_tokens` and retrying once on `invalidJSON` or `emptyResponse`.
+    public func completeSupplement(
+        title: String,
+        currentMainBody: String,
+        supplement: String,
+        currentDate: Date = Date(),
+        timeZone: TimeZone = .current,
+        config: KnotConfig,
+        apiKey: String? = nil
+    ) async throws -> SupplementResult {
+        guard let endpointURL = config.chatCompletionsURL else {
+            throw LLMError.invalidBaseURL(config.baseURL)
+        }
+        let model = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            throw LLMError.missingModel
+        }
+
+        let messages = PromptBuilder.buildSupplementMessages(
+            title: title,
+            currentMainBody: currentMainBody,
+            supplement: supplement,
+            currentDate: currentDate,
+            timeZone: timeZone
+        )
+        let supplementMaxTokens = max(self.maxTokens, 4096)
+
+        do {
+            return try await sendAndParseSupplement(
+                messages: messages,
+                endpointURL: endpointURL,
+                model: model,
+                config: config,
+                apiKey: apiKey,
+                maxTokens: supplementMaxTokens
+            )
+        } catch let error as LLMError {
+            switch error {
+            case .invalidJSON(let rawOutput):
+                var retryMessages = messages
+                if !rawOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    retryMessages.append(ChatMessage(role: "assistant", content: rawOutput))
+                }
+                retryMessages.append(PromptBuilder.retryJSONReminderMessage())
+                return try await sendAndParseSupplement(
+                    messages: retryMessages,
+                    endpointURL: endpointURL,
+                    model: model,
+                    config: config,
+                    apiKey: apiKey,
+                    maxTokens: supplementMaxTokens
+                )
+            case .emptyResponse:
+                var retryMessages = messages
+                retryMessages.append(PromptBuilder.retryJSONReminderMessage())
+                return try await sendAndParseSupplement(
+                    messages: retryMessages,
+                    endpointURL: endpointURL,
+                    model: model,
+                    config: config,
+                    apiKey: apiKey,
+                    maxTokens: supplementMaxTokens
+                )
+            default:
+                throw error
+            }
+        }
+    }
+
     /// Builds provider-compatible thinking/reasoning parameters for the given `ThinkingMode`.
     public static func thinkingParameters(for mode: ThinkingMode) -> [String: Any] {
         switch mode {
@@ -139,10 +209,52 @@ public final class OpenAICompatibleClient: Sendable {
         apiKey: String?,
         maxQuestions: Int
     ) async throws -> LLMResponseAction {
+        let responseBody = try await sendChatCompletion(
+            messages: messages,
+            endpointURL: endpointURL,
+            model: model,
+            config: config,
+            apiKey: apiKey,
+            maxTokensOverride: nil
+        )
+        return try ResponseParser.parseChatCompletionResponse(
+            responseBody,
+            maxQuestions: maxQuestions
+        )
+    }
+
+    private func sendAndParseSupplement(
+        messages: [ChatMessage],
+        endpointURL: URL,
+        model: String,
+        config: KnotConfig,
+        apiKey: String?,
+        maxTokens: Int
+    ) async throws -> SupplementResult {
+        let responseBody = try await sendChatCompletion(
+            messages: messages,
+            endpointURL: endpointURL,
+            model: model,
+            config: config,
+            apiKey: apiKey,
+            maxTokensOverride: maxTokens
+        )
+        return try ResponseParser.parseSupplementResponse(responseBody)
+    }
+
+    private func sendChatCompletion(
+        messages: [ChatMessage],
+        endpointURL: URL,
+        model: String,
+        config: KnotConfig,
+        apiKey: String?,
+        maxTokensOverride: Int?
+    ) async throws -> Data {
         let bodyData = try buildRequestBody(
             model: model,
             messages: messages,
-            thinkingMode: config.thinkingMode
+            thinkingMode: config.thinkingMode,
+            maxTokensOverride: maxTokensOverride
         )
 
         var headers: [String: String] = [
@@ -167,22 +279,20 @@ public final class OpenAICompatibleClient: Sendable {
             throw LLMError.httpError(statusCode: response.statusCode, message: message)
         }
 
-        return try ResponseParser.parseChatCompletionResponse(
-            response.body,
-            maxQuestions: maxQuestions
-        )
+        return response.body
     }
 
     private func buildRequestBody(
         model: String,
         messages: [ChatMessage],
-        thinkingMode: ThinkingMode
+        thinkingMode: ThinkingMode,
+        maxTokensOverride: Int? = nil
     ) throws -> Data {
         var payload: [String: Any] = [
             "model": model,
             "messages": messages.map { ["role": $0.role, "content": $0.content] },
             "temperature": temperature,
-            "max_tokens": maxTokens,
+            "max_tokens": maxTokensOverride ?? maxTokens,
         ]
         for (key, value) in Self.thinkingParameters(for: thinkingMode) {
             payload[key] = value

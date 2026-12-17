@@ -237,10 +237,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         escapeMonitor.onTap = { [weak self] in
             guard let self else { return }
-            // KNOT-HOOK: in Find mode, Esc handles editing cancel or delete confirmation without hiding the panel
+            // KNOT-HOOK: in Find mode, Esc handles editing/supplement cancel or delete confirmation without hiding the panel
             if self.isPanelVisible, self.appState.knotFindController.isActive {
                 if self.appState.knotFindController.isEditing {
                     self.appState.knotFindController.handleEditEscape()
+                    return
+                }
+                if self.appState.knotFindController.isSupplementing {
+                    self.appState.knotFindController.handleSupplementEscape()
                     return
                 }
                 if self.appState.knotFindController.pendingDeletePath != nil {
@@ -349,6 +353,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // KNOT-HOOK: developer aid — simulate IME compose + commit rounds in the composing input and log
+        // clip origin / text width after each commit (KNOT_DEBUG_IME_COMMIT=1 with KNOT_DEBUG_SNAPSHOT_DIR)
+        if KnotDebugSnapshot.directory != nil,
+           let imeTarget = ProcessInfo.processInfo.environment["KNOT_DEBUG_IME_COMMIT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                if !self.isPanelVisible { self.showPanel() }
+                // KNOT_DEBUG_IME_COMMIT=supplement types into the Find supplement input instead of composing
+                let startDelay: TimeInterval
+                if imeTarget == "supplement" {
+                    self.appState.knotFindController.enter()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let find = self?.appState.knotFindController else { return }
+                        find.select(index: 0)
+                        find.beginSupplementSelected()
+                    }
+                    startDelay = 2.5
+                } else {
+                    startDelay = 0.5
+                }
+                for round in 0..<30 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + startDelay + Double(round) * 0.6) { [weak self] in
+                        guard let self,
+                              let contentView = self.panel.contentView,
+                              let textView = self.findEditableTextView(in: contentView) else { return }
+                        if self.panel.firstResponder !== textView { self.panel.makeFirstResponder(textView) }
+                        textView.setMarkedText("zhongwen", selectedRange: NSRange(location: 8, length: 0),
+                                               replacementRange: NSRange(location: NSNotFound, length: 0))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                            guard let self else { return }
+                            textView.insertText("中文输入测试第\(round)段，", replacementRange: NSRange(location: NSNotFound, length: 0))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                                guard let self, let scrollView = textView.enclosingScrollView else { return }
+                                let line = "[KNOT-IME-DEBUG] round=\(round) clipOrigin=\(NSStringFromPoint(scrollView.contentView.bounds.origin)) clipWidth=\(String(format: "%.1f", scrollView.contentView.bounds.width)) textFrame=\(NSStringFromRect(textView.frame)) container=\(textView.textContainer.map { NSStringFromSize($0.containerSize) } ?? "nil") scroller=\(scrollView.hasVerticalScroller)\n"
+                                try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                                if round >= 4 && round % 2 == 0 { KnotDebugSnapshot.captureVisibleWindows(label: "imecommit-\(round)") }
+                                _ = self
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // KNOT-HOOK: developer aid — open Settings and capture every tab (mid-animation and settled)
         // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_OPEN_SETTINGS=1 are set)
         if KnotDebugSnapshot.directory != nil,
@@ -388,6 +436,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
            ProcessInfo.processInfo.environment["KNOT_DEBUG_EDIT_FLOW"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.runDebugEditFlow()
+            }
+        }
+
+        // KNOT-HOOK: developer aid — Find supplement flow (select first result -> enter supplement -> submit to AI -> log merged -> cancel without saving)
+        if ProcessInfo.processInfo.environment["KNOT_DEBUG_SUPPLEMENT_FLOW"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.runDebugSupplementFlow()
             }
         }
 
@@ -467,6 +522,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return event
                 }
 
+                // KNOT-HOOK: Find supplement mode key bindings (Cmd+Return AI merge, Cmd+Shift+Return direct append, standard text editing)
+                if self.appState.knotFindController.isSupplementing {
+                    if isReturnKey, !hasIME {
+                        if mods == .command {
+                            self.appState.knotFindController.submitSupplementToAI()
+                            return nil
+                        }
+                        if mods == [.command, .shift] {
+                            self.appState.knotFindController.appendSupplementVerbatim()
+                            return nil
+                        }
+                    }
+                    if chars == "z", (mods == .command || mods == [.command, .shift]) {
+                        self.performFirstResponderUndo(redo: mods.contains(.shift))
+                        return nil
+                    }
+                    if mods.contains(.command), let chars, let textView = activeTextView {
+                        switch chars {
+                        case "a": textView.selectAll(nil); return nil
+                        case "c": textView.copy(nil); return nil
+                        case "v": textView.paste(nil); return nil
+                        case "x": textView.cut(nil); return nil
+                        default:
+                            break
+                        }
+                    }
+                    return event
+                }
+
                 if mods.isEmpty {
                     if !hasIME {
                         if event.keyCode == 126 {
@@ -490,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
 
                 if mods == .command, let chars {
-                    if chars == "1" {
+                    if chars == "n" {
                         self.appState.knotFindController.leave()
                         return nil
                     }
@@ -835,6 +919,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             appState.knotFindController.ensureSnapshotLoadedIfNeeded()
             if appState.knotFindController.isEditing {
                 appState.knotFindController.requestEditFocus()
+            } else if appState.knotFindController.isSupplementing {
+                appState.knotFindController.requestSupplementFocus()
             } else {
                 appState.knotFindController.requestSearchFocus(selectAll: false)
             }
@@ -1381,6 +1467,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     KnotDebugSnapshot.captureVisibleWindows(label: label)
                 }
             }
+        }
+    }
+
+    // KNOT-HOOK: automated Find supplement debug flow (KNOT_DEBUG_SUPPLEMENT_FLOW=1)
+    private func runDebugSupplementFlow() {
+        if !isPanelVisible {
+            showPanel()
+        }
+        appState.knotFindController.enter()
+        waitForDebugFindResultsAndStartSupplementFlow(attempt: 0)
+    }
+
+    private func waitForDebugFindResultsAndStartSupplementFlow(attempt: Int) {
+        let find = appState.knotFindController
+        let ready = find.hasLoadedSnapshot && !find.isLoading && !find.results.isEmpty
+        if !ready && attempt < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.waitForDebugFindResultsAndStartSupplementFlow(attempt: attempt + 1)
+            }
+            return
+        }
+
+        guard !find.results.isEmpty else {
+            let line = "[KNOT-SUPPLEMENT-DEBUG] error=no find results\n"
+            try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+            return
+        }
+
+        find.select(index: 0)
+        find.beginSupplementSelected()
+        find.updateSupplementInput("补充测试：明天下午三点和小王确认方案，地点改到二楼会议室")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            KnotDebugSnapshot.captureVisibleWindows(label: "supplement-0-input")
+            let find = self.appState.knotFindController
+            find.onDebugSupplementAIOutcome = { [weak self] outcome in
+                guard let self else { return }
+                self.appState.knotFindController.onDebugSupplementAIOutcome = nil
+                switch outcome {
+                case .merged(let mergedBody):
+                    let line = "[KNOT-SUPPLEMENT-DEBUG] merged=\(mergedBody)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self else { return }
+                        KnotDebugSnapshot.captureVisibleWindows(label: "supplement-1-merged")
+                        // Cancel editing without saving.
+                        self.appState.knotFindController.cancelEditing()
+                    }
+                case .failed(let errorMessage):
+                    let line = "[KNOT-SUPPLEMENT-DEBUG] error=\(errorMessage)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                }
+            }
+            find.submitSupplementToAI()
         }
     }
 

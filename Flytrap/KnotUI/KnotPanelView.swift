@@ -687,6 +687,47 @@ struct KnotPanelShellView: View {
             )
 
             Spacer(minLength: 4)
+        } else if let supplementState = findController.supplementState {
+            // KNOT-HOOK: Find supplement footer (working indicator vs AI merge / direct append / cancel)
+            if supplementState.isWorking {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.65)
+                    Text(settings.t(.findSupplementWorking))
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.text)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                KnotKeycapActionButton(
+                    keycap: "esc",
+                    label: settings.t(.cancel),
+                    action: { findController.handleSupplementEscape() }
+                )
+            } else {
+                KnotKeycapActionButton(
+                    keycap: "⌘↩",
+                    label: settings.t(.findSupplementSubmitAI),
+                    action: { findController.submitSupplementToAI() }
+                )
+
+                KnotKeycapActionButton(
+                    keycap: "⌘⇧↩",
+                    label: settings.t(.findSupplementAppendDirect),
+                    action: { findController.appendSupplementVerbatim() }
+                )
+
+                KnotKeycapActionButton(
+                    keycap: "esc",
+                    label: settings.t(.cancel),
+                    action: { findController.handleSupplementEscape() }
+                )
+
+                Spacer(minLength: 4)
+            }
         } else if findController.pendingDeletePath != nil {
             // KNOT-HOOK: mouse-only delete confirmation footer bar
             let displayTitle = Self.truncatedDeleteTitle(findController.pendingDeleteTitle ?? "")
@@ -746,7 +787,7 @@ struct KnotPanelShellView: View {
             Spacer(minLength: 4)
 
             KnotKeycapActionButton(
-                keycap: "⌘1",
+                keycap: "⌘N",
                 label: settings.t(.findActionBackToCapture),
                 action: { findController.leave() }
             )

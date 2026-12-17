@@ -389,6 +389,7 @@ public final class MemoryStore: @unchecked Sendable {
         expectedBody: String,
         newTitle: String,
         newBody: String,
+        newSummary: String? = nil,
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
         indexBuilder: IndexBuilder? = nil
@@ -415,6 +416,9 @@ public final class MemoryStore: @unchecked Sendable {
                 note.title = trimmedTitle
             }
             note.body = newBody
+            if let newSummary {
+                note.summary = newSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             note.updated = now()
 
             var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)

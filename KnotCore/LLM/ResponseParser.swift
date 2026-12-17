@@ -30,6 +30,16 @@ public enum LLMResponseAction: Equatable, Sendable {
     case draft(DraftPayload)
 }
 
+public struct SupplementResult: Equatable, Sendable {
+    public let body: String
+    public let summary: String
+
+    public init(body: String, summary: String = "") {
+        self.body = body
+        self.summary = summary
+    }
+}
+
 /// Fault-tolerant parser for OpenAI-compatible chat completion JSON responses.
 public enum ResponseParser {
     /// Extracts assistant text from an OpenAI chat completion payload (`content`, falling back to
@@ -40,6 +50,37 @@ public enum ResponseParser {
     ) throws -> LLMResponseAction {
         let rawText = try extractAssistantText(from: data)
         return try parseModelText(rawText, maxQuestions: maxQuestions)
+    }
+
+    /// Extracts assistant text from an OpenAI chat completion payload and parses it into a `SupplementResult`.
+    public static func parseSupplementResponse(_ data: Data) throws -> SupplementResult {
+        let rawText = try extractAssistantText(from: data)
+        return try parseSupplementModelText(rawText)
+    }
+
+    /// Parses raw model output for a supplement merge request into a `SupplementResult`.
+    /// Throws `LLMError.invalidJSON` if no valid object with a non-empty `body` is found.
+    public static func parseSupplementModelText(_ rawText: String) throws -> SupplementResult {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let strippedThink = stripThinkBlocks(trimmed)
+        let primaryText = stripCodeFenceLines(strippedThink)
+
+        if let result = tryParseSupplementCandidates(from: primaryText) {
+            return result
+        }
+
+        if strippedThink != trimmed {
+            let fallbackText = stripCodeFenceLines(trimmed)
+            if let result = tryParseSupplementCandidates(from: fallbackText) {
+                return result
+            }
+        }
+
+        throw LLMError.invalidJSON(rawOutput: rawText)
     }
 
     /// Parses OpenAI-compatible `{"data":[{"id":"..."}]}` or `{"models":[{"id":"..."}|{"name":"..."}]}`
@@ -313,6 +354,24 @@ public enum ResponseParser {
             if let action = decodeAction(from: dict, maxQuestions: maxQuestions) {
                 return action
             }
+        }
+        return nil
+    }
+
+    private static func tryParseSupplementCandidates(from text: String) -> SupplementResult? {
+        let candidates = extractTopLevelJSONObjects(from: text)
+        for candidate in candidates {
+            let cleaned = removeTrailingCommas(in: candidate)
+            guard let data = cleaned.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            let body = stringValue(dict["body"])
+            guard !body.isEmpty else {
+                continue
+            }
+            let summary = stringValue(dict["summary"])
+            return SupplementResult(body: body, summary: summary)
         }
         return nil
     }

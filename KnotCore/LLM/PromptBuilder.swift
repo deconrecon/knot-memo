@@ -52,6 +52,58 @@ public enum PromptBuilder {
         ]
     }
 
+    /// Builds system and user messages for merging a user supplement into an existing memory's main body.
+    /// Always strips any raw record section before sending `<current_body>` to the model.
+    public static func buildSupplementMessages(
+        title: String,
+        currentMainBody: String,
+        supplement: String,
+        currentDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> [ChatMessage] {
+        let nowLine = formatCurrentDate(currentDate, timeZone: timeZone)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMainBody = MemorySupplement.split(body: currentMainBody).main
+        let cleanSupplement = supplement.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let systemPrompt = """
+        你是个人记忆整理助手「结绳（Knot）」。你的任务是将用户的新补充内容整合进一条已有记忆的正文中。
+
+        当前时间：\(nowLine)
+
+        必须遵守的规则：
+        1. 整合保留：把补充内容整合进现有正文。保留现有正文的全部信息、结构、标题层级、链接和图片（原样）、以及任务复选框状态（`- [x]`、`✅ 日期`、`📅 日期`）。
+        2. 更正替换：补充内容是更正时，用新说法替换旧说法，不保留错误信息。
+        3. 严禁编造：只使用现有正文和补充内容中明确提供的信息，不得补充用户没说的事实、原因、背景、数值、时间或结论。
+        4. 相对时间换算：若补充内容提到"明天""周三""下周五"等相对时间，请根据上面的"当前时间"换算为绝对日期（YYYY-MM-DD），并在正文中同时保留用户的原说法。
+        5. 待办复选框（Tasks）：只有用户明确打算去做的动作，才写成 `- [ ] ` 复选框；能确定具体日期时，在行尾加 ` 📅 YYYY-MM-DD`（"明天""下周三"这类相对说法按上面的"当前时间"换算成具体日期）；想法、以后可能、建议、灵感，都不写成复选框。
+           (English rule: Only format concrete actions the user explicitly intends to do as `- [ ] ` checkboxes; append ` 📅 YYYY-MM-DD` at the end of the line when a specific date is known, resolving relative dates such as "tomorrow" or "next Wednesday" from the current time above; never use checkboxes for ideas, maybes, suggestions, or inspirations.)
+        6. 语言跟随：输出语言跟随原正文。
+        7. 不要输出"原始记录"（或 "Original Record"）段，系统会自动维护原始记录。
+        8. 只输出一个合法 JSON 对象，不要输出任何额外说明或 Markdown 代码块围栏：
+           {"body":"整合后的完整正文（Markdown）","summary":"一句话摘要"}
+        """
+
+        let userPrompt = """
+        <title>
+        \(cleanTitle)
+        </title>
+
+        <current_body>
+        \(cleanMainBody)
+        </current_body>
+
+        <supplement>
+        \(cleanSupplement)
+        </supplement>
+        """
+
+        return [
+            ChatMessage(role: "system", content: systemPrompt),
+            ChatMessage(role: "user", content: userPrompt),
+        ]
+    }
+
     /// Appended on the single automatic retry after JSON parsing failure.
     public static func retryJSONReminderMessage() -> ChatMessage {
         ChatMessage(

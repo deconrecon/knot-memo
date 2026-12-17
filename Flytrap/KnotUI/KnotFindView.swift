@@ -21,6 +21,7 @@ struct KnotFindView: View {
     @State private var showSlowLoadingHint: Bool = false
     @State private var hoveredRowIndex: Int? = nil // KNOT-HOOK
     @State private var editBodyLayoutRevision: Int = 0 // KNOT-HOOK
+    @State private var supplementInputLayoutRevision: Int = 0 // KNOT-HOOK
 
     private static let shortDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -33,14 +34,14 @@ struct KnotFindView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchRow
-                .opacity(findController.isEditing ? 0.45 : 1.0)
-                .disabled(findController.isEditing)
-                .allowsHitTesting(!findController.isEditing)
+                .opacity(findController.isBusyWithNote ? 0.45 : 1.0)
+                .disabled(findController.isBusyWithNote)
+                .allowsHitTesting(!findController.isBusyWithNote)
 
             categoryRow
-                .opacity(findController.isEditing ? 0.45 : 1.0)
-                .disabled(findController.isEditing)
-                .allowsHitTesting(!findController.isEditing)
+                .opacity(findController.isBusyWithNote ? 0.45 : 1.0)
+                .disabled(findController.isBusyWithNote)
+                .allowsHitTesting(!findController.isBusyWithNote)
 
             if theme.usesCardShell {
                 bodyContent
@@ -186,7 +187,7 @@ struct KnotFindView: View {
     private var bodyContent: some View {
         if !findController.isRootDirectoryConfigured {
             unconfiguredRootBody
-        } else if !findController.results.isEmpty || findController.isEditing {
+        } else if !findController.results.isEmpty || findController.isBusyWithNote {
             splitResultsBody
         } else if findController.isLoading {
             loadingBody
@@ -207,9 +208,9 @@ struct KnotFindView: View {
                 .frame(width: Self.listWidth)
                 .frame(maxHeight: .infinity)
                 .background(theme.usesCardShell ? Color.clear : theme.panel)
-                .opacity(findController.isEditing ? 0.45 : 1.0)
-                .disabled(findController.isEditing)
-                .allowsHitTesting(!findController.isEditing)
+                .opacity(findController.isBusyWithNote ? 0.45 : 1.0)
+                .disabled(findController.isBusyWithNote)
+                .allowsHitTesting(!findController.isBusyWithNote)
 
             Rectangle()
                 .fill(theme.line)
@@ -251,7 +252,7 @@ struct KnotFindView: View {
         }
         // KNOT-HOOK: select the hovered row immediately when right-clicking to open its context menu
         .background(
-            KnotRightClickMonitor(isEnabled: !findController.isEditing) {
+            KnotRightClickMonitor(isEnabled: !findController.isBusyWithNote) {
                 if let hovered = hoveredRowIndex {
                     findController.select(index: hovered)
                 }
@@ -363,6 +364,10 @@ struct KnotFindView: View {
                 findController.select(index: index)
                 findController.beginEditingSelected()
             }
+            Button(settings.t(.findActionSupplementEllipsis)) {
+                findController.select(index: index)
+                findController.beginSupplementSelected()
+            }
             Button(settings.t(.findActionCopyBody)) {
                 findController.select(index: index)
                 findController.copySelectedBody()
@@ -433,6 +438,8 @@ struct KnotFindView: View {
     private var rightDetailColumn: some View {
         if let editState = findController.editState {
             editorColumn(editState: editState)
+        } else if let supplementState = findController.supplementState {
+            supplementColumn(supplementState: supplementState)
         } else {
             previewColumn
         }
@@ -517,6 +524,19 @@ struct KnotFindView: View {
                         }
                     )
                     .padding(.top, 16)
+
+                    // KNOT-HOOK: subtle entry button at the end of preview to supplement this memory
+                    Button(action: {
+                        findController.beginSupplementSelected()
+                    }) {
+                        Text(settings.t(.findActionSupplementPlus))
+                            .font(.system(size: 13))
+                            .foregroundColor(theme.accent)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 16)
                 }
                 .padding(.vertical, 20)
                 .padding(.horizontal, 24)
@@ -531,6 +551,82 @@ struct KnotFindView: View {
         } else {
             Color.clear
         }
+    }
+
+    // KNOT-HOOK: read-only preview above + supplement input below
+    private func supplementColumn(supplementState: KnotFindController.SupplementState) -> some View {
+        let inputBinding = Binding<String>(
+            get: { findController.supplementState?.input ?? supplementState.input },
+            set: { findController.updateSupplementInput($0) }
+        )
+        let entry = findController.entry(for: supplementState.relativePath) ?? findController.selectedEntry
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if let entry {
+                let note = entry.note
+                let dateStr = Self.shortDateFormatter.string(from: note.created)
+                let metaLine = buildMetadataLine(note: note, formattedDate: dateStr)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(note.title)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !metaLine.isEmpty {
+                            Text(metaLine)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(theme.text2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 6)
+                        }
+
+                        KnotMarkdownPreviewView(
+                            markdown: note.body,
+                            rootDirectoryURL: settings.rootDirectoryURL,
+                            todayString: findController.effectiveTodayString,
+                            onToggleTask: nil
+                        )
+                        .padding(.top, 16)
+                    }
+                    .padding(.vertical, 20)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer(minLength: 0)
+            }
+
+            Rectangle()
+                .fill(theme.line)
+                .frame(height: 1)
+
+            CapturePanelTextView(
+                text: inputBinding,
+                fontSize: 14,
+                lineHeightMultiple: 1.5,
+                minLines: 3,
+                maxLines: 6,
+                textColor: theme.textNS,
+                insertionPointColor: theme.accentNS,
+                placeholder: settings.t(.findSupplementPlaceholder),
+                placeholderColor: theme.text2NS,
+                layoutRevision: supplementInputLayoutRevision,
+                onLayoutInvalidated: { supplementInputLayoutRevision &+= 1 },
+                isEditable: !supplementState.isWorking
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 24)
+            .opacity(supplementState.isWorking ? 0.55 : 1.0)
+            .disabled(supplementState.isWorking)
+            .allowsHitTesting(!supplementState.isWorking)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(KnotEditFocusAnchor(focusSignal: findController.supplementFocusSignal))
+        .id("supplement-\(supplementState.relativePath)")
     }
 
     private func buildMetadataLine(note: MemoryNote, formattedDate: String) -> String {
@@ -1003,6 +1099,7 @@ private struct KnotMarkdownPreviewView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(onToggleTask == nil)
 
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(inlineMarkdown(task.text))
@@ -1492,7 +1589,8 @@ private struct KnotEditFocusAnchor: NSViewRepresentable {
         DispatchQueue.main.async {
             guard let window = nsView.window,
                   let contentView = window.contentView,
-                  let textView = Self.findEditableTextView(in: contentView) else {
+                  let textView = Self.findEditableTextView(in: contentView),
+                  textView.isEditable else {
                 return
             }
             window.makeFirstResponder(textView)

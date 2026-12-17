@@ -65,7 +65,7 @@ public enum MemoryTasks {
         options: []
     )
 
-    private static let rawRecordHeadings: Set<String> = [
+    static let rawRecordHeadings: Set<String> = [
         L10n.noteRawRecordHeading.text(.zhHans),
         L10n.noteRawRecordHeading.text(.en),
     ]
@@ -241,7 +241,7 @@ public enum MemoryTasks {
         return result
     }
 
-    private static func isRawRecordHeading(_ trimmedLine: String) -> Bool {
+    static func isRawRecordHeading(_ trimmedLine: String, exactLevel: Int? = nil) -> Bool {
         var hashes = 0
         var idx = trimmedLine.startIndex
         while idx < trimmedLine.endIndex && trimmedLine[idx] == "#" && hashes < 6 {
@@ -249,6 +249,9 @@ public enum MemoryTasks {
             idx = trimmedLine.index(after: idx)
         }
         guard hashes > 0, idx < trimmedLine.endIndex, trimmedLine[idx] == " " else {
+            return false
+        }
+        if let exactLevel, hashes != exactLevel {
             return false
         }
         let title = trimmedLine[idx...].trimmingCharacters(in: .whitespaces)

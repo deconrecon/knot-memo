@@ -43,6 +43,7 @@ enum KnotDebugGallery {
         let results: [MemorySearchResult]
         let selectedIndex: Int
         let editState: KnotFindController.EditState?
+        let supplementState: KnotFindController.SupplementState?
         let pendingDeletePath: String?
     }
 
@@ -166,6 +167,7 @@ enum KnotDebugGallery {
                         results: findSample.results,
                         selectedIndex: findSample.selectedIndex,
                         editState: findSample.editState,
+                        supplementState: findSample.supplementState,
                         pendingDeletePath: findSample.pendingDeletePath
                     )
 
@@ -756,6 +758,27 @@ enum KnotDebugGallery {
                 body: entry.note.body + "\n- [ ] 确认诊所停车位置 📅 2026-12-23"
             )
         }
+        let sampleSupplementInputText = "补充：改到周四下午两点，顺便让医生检查一下智齿情况。"
+        let sampleSupplementInput: KnotFindController.SupplementState? = firstRecentEntry.map { entry in
+            KnotFindController.SupplementState(
+                relativePath: entry.relativePath,
+                originalTitle: entry.note.title,
+                originalBody: entry.note.body,
+                originalStatus: entry.note.status,
+                input: sampleSupplementInputText,
+                isWorking: false
+            )
+        }
+        let sampleSupplementWorking: KnotFindController.SupplementState? = firstRecentEntry.map { entry in
+            KnotFindController.SupplementState(
+                relativePath: entry.relativePath,
+                originalTitle: entry.note.title,
+                originalBody: entry.note.body,
+                originalStatus: entry.note.status,
+                input: sampleSupplementInputText,
+                isWorking: true
+            )
+        }
 
         return [
             FindSampleCase(
@@ -768,6 +791,7 @@ enum KnotDebugGallery {
                 results: resultsDental,
                 selectedIndex: 0,
                 editState: nil,
+                supplementState: nil,
                 pendingDeletePath: nil
             ),
             FindSampleCase(
@@ -780,6 +804,7 @@ enum KnotDebugGallery {
                 results: resultsRecent,
                 selectedIndex: 0,
                 editState: nil,
+                supplementState: nil,
                 pendingDeletePath: nil
             ),
             FindSampleCase(
@@ -792,6 +817,7 @@ enum KnotDebugGallery {
                 results: resultsEmpty,
                 selectedIndex: 0,
                 editState: nil,
+                supplementState: nil,
                 pendingDeletePath: nil
             ),
             // KNOT-HOOK: To-Do view (overdue, due today, no due date; preview shows checked + unchecked)
@@ -805,6 +831,7 @@ enum KnotDebugGallery {
                 results: resultsTodos,
                 selectedIndex: 0,
                 editState: nil,
+                supplementState: nil,
                 pendingDeletePath: nil
             ),
             // KNOT-HOOK: Find inline editor with unsaved changes
@@ -818,6 +845,7 @@ enum KnotDebugGallery {
                 results: resultsRecent,
                 selectedIndex: 0,
                 editState: sampleEditState,
+                supplementState: nil,
                 pendingDeletePath: nil
             ),
             // KNOT-HOOK: Find footer delete confirmation bar
@@ -831,7 +859,36 @@ enum KnotDebugGallery {
                 results: resultsRecent,
                 selectedIndex: 0,
                 editState: nil,
+                supplementState: nil,
                 pendingDeletePath: firstRecentPath
+            ),
+            // KNOT-HOOK: Find supplement mode with user input
+            FindSampleCase(
+                index: 17,
+                slug: "find-supplement-input",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
+                results: resultsRecent,
+                selectedIndex: 0,
+                editState: nil,
+                supplementState: sampleSupplementInput,
+                pendingDeletePath: nil
+            ),
+            // KNOT-HOOK: Find supplement mode while AI is merging
+            FindSampleCase(
+                index: 18,
+                slug: "find-supplement-working",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
+                results: resultsRecent,
+                selectedIndex: 0,
+                editState: nil,
+                supplementState: sampleSupplementWorking,
+                pendingDeletePath: nil
             ),
         ]
     }

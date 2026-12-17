@@ -1,6 +1,16 @@
 import SwiftUI
 import AppKit
 
+/// KNOT-HOOK: clip view that prevents horizontal scrolling so speculative or wide layouts
+/// cannot leave the text view shifted off to the right.
+final class KnotVerticalClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        rect.origin.x = 0
+        return rect
+    }
+}
+
 /// KNOT-HOOK: scroll view that keeps its text view's frame at the top-left origin. When SwiftUI
 /// resized the scroll view after the text view had sized itself (e.g. the note editor growing to
 /// its fixed height), the text view kept a stale negative origin (measured: y = -173), so the
@@ -13,6 +23,11 @@ final class KnotTextScrollView: NSScrollView {
             documentView.setFrameOrigin(.zero)
         }
         if let textView = documentView as? NSTextView {
+            // KNOT-HOOK: wrap to the visible width; an always-visible (legacy) scroller narrows the clip view
+            let clipWidth = contentView.bounds.width
+            if clipWidth > 1, abs(textView.frame.width - clipWidth) > 0.5 {
+                textView.setFrameSize(NSSize(width: clipWidth, height: textView.frame.height))
+            }
             let clipHeight = contentView.bounds.height
             if abs(textView.minSize.height - clipHeight) > 0.5 {
                 textView.minSize = NSSize(width: 0, height: clipHeight)
@@ -129,9 +144,13 @@ struct CapturePanelTextView: NSViewRepresentable {
     var onLayoutInvalidated: (() -> Void)? = nil
     /// KNOT-HOOK: put the caret at the start and show the first line (editing an existing note)
     var startsAtTop: Bool = false
+    /// KNOT-HOOK: allow disabling editing while an AI supplement request is in flight
+    var isEditable: Bool = true
 
     // KNOT-HOOK: diagnostic counter tracking how many times makeNSView has been invoked
     static var makeNSViewCount: Int = 0
+    // KNOT-HOOK (debug): log every sizeThatFits pass when KNOT_DEBUG_IME_COMMIT is set
+    static let debugLogSizing = ProcessInfo.processInfo.environment["KNOT_DEBUG_IME_COMMIT"] != nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -167,7 +186,7 @@ struct CapturePanelTextView: NSViewRepresentable {
         textView.drawsBackground = false
         textView.isRichText = false
         textView.allowsUndo = true
-        textView.isEditable = true
+        textView.isEditable = isEditable
         textView.isSelectable = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -190,6 +209,9 @@ struct CapturePanelTextView: NSViewRepresentable {
         )
 
         let scrollView = KnotTextScrollView() // KNOT-HOOK: keeps the text view anchored at the top
+        let clipView = KnotVerticalClipView() // KNOT-HOOK: disallow horizontal scrolling
+        clipView.drawsBackground = false
+        scrollView.contentView = clipView
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
@@ -237,6 +259,12 @@ struct CapturePanelTextView: NSViewRepresentable {
         }
         if textView.insertionPointColor != insertionPointColor {
             textView.insertionPointColor = insertionPointColor
+        }
+        if textView.isEditable != isEditable {
+            textView.isEditable = isEditable
+            if !isEditable, let window = textView.window, window.firstResponder === textView {
+                window.makeFirstResponder(nil)
+            }
         }
         if let editable = textView as? EditableTextView {
             let newPlaceholder = makePlaceholder()
@@ -287,7 +315,12 @@ struct CapturePanelTextView: NSViewRepresentable {
             return nil
         }
 
-        let targetWidth = max(proposal.width ?? scrollView.bounds.width, 120)
+        let liveWidth = scrollView.frame.width
+        let proposedWidth: CGFloat? = proposal.width.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let fallbackWidth: CGFloat = (liveWidth.isFinite && liveWidth > 1) ? liveWidth : 400
+        let layoutWidth = max(proposedWidth ?? fallbackWidth, 60)
+        let isLivePass = liveWidth <= 1 || abs(layoutWidth - liveWidth) < 0.5
+
         // KNOT-HOOK: one line is the font's default line height times the multiple (15pt → 27.9),
         // not fontSize × multiple (24), so the field no longer jumps taller on the first keystroke.
         let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
@@ -295,23 +328,86 @@ struct CapturePanelTextView: NSViewRepresentable {
         let minHeight = singleLineHeight * CGFloat(max(minLines, 1))
         let maxHeight = singleLineHeight * CGFloat(max(maxLines, minLines))
 
-        var measured: CGFloat = minHeight
-        if !textView.string.isEmpty {
-            if abs(textView.frame.width - targetWidth) > 0.5 {
-                textView.frame.size.width = targetWidth
+        // KNOT-HOOK: speculative SwiftUI sizing passes must not mutate the live text view,
+        // text container, scroller visibility, scroll position, or selection.
+        if !isLivePass {
+            var measured: CGFloat = minHeight
+            if !textView.string.isEmpty {
+                let tempStorage: NSTextStorage
+                if let sourceStorage = textView.textStorage {
+                    tempStorage = NSTextStorage(attributedString: sourceStorage)
+                } else {
+                    tempStorage = NSTextStorage(string: textView.string, attributes: makeAttributes())
+                }
+                let tempLayoutManager = NSLayoutManager()
+                let tempContainer = NSTextContainer(size: NSSize(width: layoutWidth, height: .greatestFiniteMagnitude))
+                tempContainer.lineFragmentPadding = textContainer.lineFragmentPadding
+                tempLayoutManager.addTextContainer(tempContainer)
+                tempStorage.addLayoutManager(tempLayoutManager)
+
+                func measureTempHeight(atWidth width: CGFloat) -> CGFloat {
+                    tempContainer.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+                    tempLayoutManager.ensureLayout(for: tempContainer)
+                    let usedRect = tempLayoutManager.usedRect(for: tempContainer)
+                    let extraMaxY = tempLayoutManager.extraLineFragmentRect.maxY
+                    return ceil(max(usedRect.height, extraMaxY))
+                }
+
+                measured = measureTempHeight(atWidth: layoutWidth)
+                if measured > maxHeight + 1 && scrollView.scrollerStyle == .legacy {
+                    let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+                    measured = measureTempHeight(atWidth: max(layoutWidth - scrollerWidth, 60))
+                }
             }
-            let previousWidth = textContainer.containerSize.width
-            if abs(previousWidth - targetWidth) > 0.5 {
-                textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            let clampedHeight = min(max(measured, minHeight), maxHeight)
+            let needsScroll = measured > maxHeight + 1
+            if Self.debugLogSizing {
+                let line = "[KNOT-SIZE-DEBUG] live=false proposal=\(proposal.width.map { String(describing: $0) } ?? "nil") target=\(layoutWidth) measured=\(measured) max=\(maxHeight) needsScroll=\(needsScroll) frameW=\(textView.frame.width) clipW=\(scrollView.contentView.bounds.width) clipOrigin=\(NSStringFromPoint(scrollView.contentView.bounds.origin))\n"
+                try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+            }
+            return CGSize(width: layoutWidth, height: clampedHeight)
+        }
+
+        func measureHeight(atWidth width: CGFloat) -> CGFloat {
+            if abs(textView.frame.width - width) > 0.5 {
+                textView.frame.size.width = width
+            }
+            if abs(textContainer.containerSize.width - width) > 0.5 {
+                textContainer.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
             }
             layoutManager.ensureLayout(for: textContainer)
             let usedRect = layoutManager.usedRect(for: textContainer)
             let extraMaxY = layoutManager.extraLineFragmentRect.maxY
-            measured = ceil(max(usedRect.height, extraMaxY))
+            return ceil(max(usedRect.height, extraMaxY))
+        }
+
+        var measured: CGFloat = minHeight
+        if !textView.string.isEmpty {
+            measured = measureHeight(atWidth: layoutWidth)
+            // KNOT-HOOK: once it scrolls, a legacy (always-visible) scroller takes its width from the
+            // text area; lay out at the narrower width so line ends are not hidden under the scroller.
+            if measured > maxHeight + 1 && scrollView.scrollerStyle == .legacy {
+                let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+                measured = measureHeight(atWidth: max(layoutWidth - scrollerWidth, 60))
+            }
+            // KNOT-HOOK: mid-edit (e.g. during IME composition) the layout manager can report a zero
+            // height for non-empty text; reuse the last good height so the scroller does not flip off
+            // and the clip view does not jump back to the top.
+            if measured <= 0.5 {
+                measured = context.coordinator.lastMeasuredHeight ?? minHeight
+            } else {
+                context.coordinator.lastMeasuredHeight = measured
+            }
+        } else {
+            context.coordinator.lastMeasuredHeight = nil
         }
 
         let clampedHeight = min(max(measured, minHeight), maxHeight)
         let needsScroll = measured > maxHeight + 1
+        if Self.debugLogSizing {
+            let line = "[KNOT-SIZE-DEBUG] live=true proposal=\(proposal.width.map { String(describing: $0) } ?? "nil") target=\(layoutWidth) measured=\(measured) max=\(maxHeight) needsScroll=\(needsScroll) frameW=\(textView.frame.width) clipW=\(scrollView.contentView.bounds.width) clipOrigin=\(NSStringFromPoint(scrollView.contentView.bounds.origin))\n"
+            try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+        }
         if scrollView.hasVerticalScroller != needsScroll {
             scrollView.hasVerticalScroller = needsScroll
         }
@@ -357,7 +453,7 @@ struct CapturePanelTextView: NSViewRepresentable {
                 }
             }
         }
-        return CGSize(width: targetWidth, height: clampedHeight)
+        return CGSize(width: layoutWidth, height: clampedHeight)
     }
 
     private func makePlaceholder() -> NSAttributedString? {
@@ -386,6 +482,7 @@ struct CapturePanelTextView: NSViewRepresentable {
         var lastAppliedStyle: TextStyle? = nil // KNOT-HOOK
         var lastSentText: String? = nil // KNOT-HOOK
         var hasAppliedInitialScrollToTop: Bool = false // KNOT-HOOK
+        var lastMeasuredHeight: CGFloat? = nil // KNOT-HOOK: last non-zero live measurement
 
         init(_ parent: CapturePanelTextView) {
             self.parent = parent

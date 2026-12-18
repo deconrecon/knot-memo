@@ -7,6 +7,7 @@ public struct KnotFlowPolicy: Equatable, Sendable {
     public var modelName: String
     public var defaultUntitledTitle: String
     public var language: ResolvedLanguage
+    public var allowTemporary: Bool
 
     public init(
         maxGrillRounds: Int = KnotConfig.defaultMaxGrillRounds,
@@ -14,7 +15,8 @@ public struct KnotFlowPolicy: Equatable, Sendable {
         taxonomy: Taxonomy = .defaultTaxonomy(for: .zhHans),
         modelName: String = "",
         defaultUntitledTitle: String? = nil,
-        language: ResolvedLanguage = .zhHans
+        language: ResolvedLanguage = .zhHans,
+        allowTemporary: Bool = true
     ) {
         self.maxGrillRounds = min(max(maxGrillRounds, KnotConfig.minGrillRounds), KnotConfig.maxGrillRoundsLimit)
         self.maxQuestionsPerRound = max(maxQuestionsPerRound, 1)
@@ -22,6 +24,7 @@ public struct KnotFlowPolicy: Equatable, Sendable {
         self.modelName = modelName
         self.language = language
         self.defaultUntitledTitle = defaultUntitledTitle ?? L10n.untitledNote.text(language)
+        self.allowTemporary = allowTemporary
     }
 }
 
@@ -202,19 +205,62 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
     public let rawInput: String
     public let qaHistory: [QATurn]
     public let forceDraft: Bool
+    public let allowTemporary: Bool
 
     public init(
         requestID: Int,
         round: Int,
         rawInput: String,
         qaHistory: [QATurn] = [],
-        forceDraft: Bool = false
+        forceDraft: Bool = false,
+        allowTemporary: Bool = true
     ) {
         self.requestID = requestID
         self.round = round
         self.rawInput = rawInput
         self.qaHistory = qaHistory
         self.forceDraft = forceDraft
+        self.allowTemporary = allowTemporary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestID
+        case round
+        case rawInput
+        case qaHistory
+        case forceDraft
+        case allowTemporary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestID = try container.decode(Int.self, forKey: .requestID)
+        self.round = try container.decode(Int.self, forKey: .round)
+        self.rawInput = try container.decode(String.self, forKey: .rawInput)
+        self.qaHistory = try container.decode([QATurn].self, forKey: .qaHistory)
+        self.forceDraft = try container.decode(Bool.self, forKey: .forceDraft)
+        self.allowTemporary = (try? container.decodeIfPresent(Bool.self, forKey: .allowTemporary)) ?? true
+    }
+
+    /// Builds a `PromptContext` from this request, propagating `allowTemporary`.
+    public func makePromptContext(
+        taxonomy: Taxonomy,
+        frequentTags: [String] = [],
+        currentDate: Date = Date(),
+        timeZone: TimeZone = .current,
+        maxQuestions: Int = 3
+    ) -> PromptContext {
+        PromptContext(
+            rawInput: rawInput,
+            qaHistory: qaHistory,
+            taxonomy: taxonomy,
+            frequentTags: frequentTags,
+            currentDate: currentDate,
+            timeZone: timeZone,
+            forceDraft: forceDraft,
+            maxQuestions: maxQuestions,
+            allowTemporary: allowTemporary
+        )
     }
 }
 
@@ -334,7 +380,8 @@ public enum KnotFlowReducer {
                     round: 1,
                     rawInput: ctx.rawInput,
                     qaHistory: [],
-                    forceDraft: forceDraft
+                    forceDraft: forceDraft,
+                    allowTemporary: policy.allowTemporary
                 )
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 
@@ -444,7 +491,8 @@ public enum KnotFlowReducer {
                         taxonomy: policy.taxonomy,
                         modelName: policy.modelName,
                         defaultTitle: policy.defaultUntitledTitle,
-                        language: policy.language
+                        language: policy.language,
+                        allowTemporary: policy.allowTemporary
                     )
                     let preview = PreviewContext(
                         draft: organized,
@@ -516,7 +564,8 @@ public enum KnotFlowReducer {
                     round: nextRound,
                     rawInput: ctx.rawInput,
                     qaHistory: mergedQA,
-                    forceDraft: forceDraft
+                    forceDraft: forceDraft,
+                    allowTemporary: policy.allowTemporary
                 )
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 
@@ -538,7 +587,8 @@ public enum KnotFlowReducer {
                     round: nextRound,
                     rawInput: ctx.rawInput,
                     qaHistory: mergedQA,
-                    forceDraft: true
+                    forceDraft: true,
+                    allowTemporary: policy.allowTemporary
                 )
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 
@@ -605,7 +655,8 @@ public enum KnotFlowReducer {
                     round: 1,
                     rawInput: ctx.rawInput,
                     qaHistory: ctx.qaHistory,
-                    forceDraft: true
+                    forceDraft: true,
+                    allowTemporary: policy.allowTemporary
                 )
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 

@@ -55,6 +55,12 @@ public struct KnotConfig: Codable, Equatable, Sendable {
     public var theme: AppTheme
     /// Voice input (microphone button and ⌃⇧Space). Off by default: the button is easy to hit by accident.
     public var enableDictation: Bool
+    /// Retention days for temporary (`low`) memories before they are eligible for archiving.
+    public var temporaryRetentionDays: Int
+    /// Whether Knot automatically archives expired temporary memories.
+    public var autoArchiveTemporary: Bool
+    /// Whether AI organization is allowed to suggest `low` (temporary) importance.
+    public var allowAITemporary: Bool
 
     /// Backwards-compatible read-only view of `thinkingMode == .off`.
     public var disableThinking: Bool {
@@ -75,7 +81,10 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         enableLegacyAgentMode: Bool = false,
         appearance: AppAppearance = .system,
         theme: AppTheme = .paper,
-        enableDictation: Bool = false
+        enableDictation: Bool = false,
+        temporaryRetentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
+        autoArchiveTemporary: Bool = true,
+        allowAITemporary: Bool = true
     ) {
         self.rootDirectoryPath = rootDirectoryPath
         self.baseURL = baseURL
@@ -91,12 +100,16 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         self.appearance = appearance
         self.theme = theme
         self.enableDictation = enableDictation
+        self.temporaryRetentionDays = temporaryRetentionDays
+        self.autoArchiveTemporary = autoArchiveTemporary
+        self.allowAITemporary = allowAITemporary
     }
 
     private enum CodingKeys: String, CodingKey {
         case rootDirectoryPath, baseURL, modelName, thinkingMode, disableThinking, timeoutSeconds, maxGrillRounds
         case primaryHotkey, transcriptionLanguage, interfaceLanguage, launchAtLogin, enableLegacyAgentMode
         case appearance, theme, enableDictation
+        case temporaryRetentionDays, autoArchiveTemporary, allowAITemporary
     }
 
     /// Tolerant decoding: a key that is missing (saved by an older version) or holds a value this
@@ -132,7 +145,10 @@ public struct KnotConfig: Codable, Equatable, Sendable {
             enableLegacyAgentMode: value(.enableLegacyAgentMode, defaults.enableLegacyAgentMode),
             appearance: value(.appearance, defaults.appearance),
             theme: value(.theme, defaults.theme),
-            enableDictation: value(.enableDictation, defaults.enableDictation)
+            enableDictation: value(.enableDictation, defaults.enableDictation),
+            temporaryRetentionDays: value(.temporaryRetentionDays, defaults.temporaryRetentionDays),
+            autoArchiveTemporary: value(.autoArchiveTemporary, defaults.autoArchiveTemporary),
+            allowAITemporary: value(.allowAITemporary, defaults.allowAITemporary)
         )
     }
 
@@ -152,6 +168,9 @@ public struct KnotConfig: Codable, Equatable, Sendable {
         try container.encode(appearance, forKey: .appearance)
         try container.encode(theme, forKey: .theme)
         try container.encode(enableDictation, forKey: .enableDictation)
+        try container.encode(temporaryRetentionDays, forKey: .temporaryRetentionDays)
+        try container.encode(autoArchiveTemporary, forKey: .autoArchiveTemporary)
+        try container.encode(allowAITemporary, forKey: .allowAITemporary)
     }
 
     public var clampedTimeoutSeconds: Int {
@@ -160,6 +179,10 @@ public struct KnotConfig: Codable, Equatable, Sendable {
 
     public var clampedMaxGrillRounds: Int {
         min(max(maxGrillRounds, Self.minGrillRounds), Self.maxGrillRoundsLimit)
+    }
+
+    public var clampedTemporaryRetentionDays: Int {
+        MemoryImportancePolicy.clampRetentionDays(temporaryRetentionDays)
     }
 
     public var isConfiguredForLLM: Bool {

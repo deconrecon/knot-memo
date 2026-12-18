@@ -4,11 +4,18 @@ public struct MemorySearchQuery: Equatable, Sendable {
     public var text: String
     public var limit: Int
     public var category: String?
+    public var importance: MemoryImportance?
 
-    public init(text: String, limit: Int = 10, category: String? = nil) {
+    public init(
+        text: String,
+        limit: Int = 10,
+        category: String? = nil,
+        importance: MemoryImportance? = nil
+    ) {
         self.text = text
         self.limit = limit
         self.category = category
+        self.importance = importance
     }
 }
 
@@ -21,6 +28,8 @@ public struct MemorySearchResult: Equatable, Sendable {
     public let created: Date
     public let snippet: String
     public let score: Int
+    public let importance: MemoryImportance
+    public let expires: String?
 
     public init(
         relativePath: String,
@@ -30,7 +39,9 @@ public struct MemorySearchResult: Equatable, Sendable {
         summary: String,
         created: Date,
         snippet: String,
-        score: Int = 0
+        score: Int = 0,
+        importance: MemoryImportance = .normal,
+        expires: String? = nil
     ) {
         self.relativePath = relativePath
         self.title = title
@@ -40,6 +51,8 @@ public struct MemorySearchResult: Equatable, Sendable {
         self.created = created
         self.snippet = snippet
         self.score = score
+        self.importance = importance
+        self.expires = expires
     }
 }
 
@@ -53,9 +66,15 @@ public extension MemorySearching {
     func search(
         query: String,
         limit: Int = 10,
-        category: String? = nil
+        category: String? = nil,
+        importance: MemoryImportance? = nil
     ) throws -> [MemorySearchResult] {
-        try search(MemorySearchQuery(text: query, limit: limit, category: category))
+        try search(MemorySearchQuery(
+            text: query,
+            limit: limit,
+            category: category,
+            importance: importance
+        ))
     }
 }
 
@@ -101,13 +120,14 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
         Self.search(query, in: entries, snippetRadius: snippetRadius)
     }
 
-    /// Returns up to `limit` most recently created memories from `entries`, optionally filtered by `category`.
+    /// Returns up to `limit` most recently created memories from `entries`, optionally filtered by `category` and `importance`.
     public func recent(
         limit: Int,
         category: String? = nil,
+        importance: MemoryImportance? = nil,
         in entries: [StoredMemoryEntry]
     ) -> [MemorySearchResult] {
-        Self.recent(limit: limit, category: category, in: entries)
+        Self.recent(limit: limit, category: category, importance: importance, in: entries)
     }
 
     /// Static in-memory search over `entries` (no disk I/O).
@@ -136,10 +156,16 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 continue
             }
 
-            guard let score = score(entry: entry, terms: terms) else {
+            let noteImportance = entry.note.importance
+            if let importanceFilter = query.importance, noteImportance != importanceFilter {
                 continue
             }
 
+            guard let baseScore = score(entry: entry, terms: terms) else {
+                continue
+            }
+
+            let weightedScore = baseScore * noteImportance.searchMultiplierPercent / 100
             let snippet = makeSnippet(for: entry.note, terms: terms, radius: radius)
             matches.append(MemorySearchResult(
                 relativePath: entry.relativePath,
@@ -149,13 +175,18 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 summary: entry.note.summary,
                 created: entry.note.created,
                 snippet: snippet,
-                score: score
+                score: weightedScore,
+                importance: noteImportance,
+                expires: entry.note.expires
             ))
         }
 
         matches.sort { lhs, rhs in
             if lhs.score != rhs.score {
                 return lhs.score > rhs.score
+            }
+            if lhs.importance.sortRank != rhs.importance.sortRank {
+                return lhs.importance.sortRank > rhs.importance.sortRank
             }
             if lhs.created != rhs.created {
                 return lhs.created > rhs.created
@@ -174,6 +205,7 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
     public static func recent(
         limit: Int,
         category: String? = nil,
+        importance: MemoryImportance? = nil,
         in entries: [StoredMemoryEntry]
     ) -> [MemorySearchResult] {
         guard limit > 0 else { return [] }
@@ -191,6 +223,11 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 continue
             }
 
+            let noteImportance = entry.note.importance
+            if let importanceFilter = importance, noteImportance != importanceFilter {
+                continue
+            }
+
             let snippet = makeRecentSnippet(for: entry.note, maxLength: recentSnippetMaxLength)
             items.append(MemorySearchResult(
                 relativePath: entry.relativePath,
@@ -200,7 +237,9 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 summary: entry.note.summary,
                 created: entry.note.created,
                 snippet: snippet,
-                score: 0
+                score: 0,
+                importance: noteImportance,
+                expires: entry.note.expires
             ))
         }
 

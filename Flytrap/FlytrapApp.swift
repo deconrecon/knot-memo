@@ -72,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 appState: appState,
                 controller: appState.knotController,
                 findController: appState.knotFindController,
+                cleanupController: appState.knotCleanupController,
                 settings: knotSettings,
                 onToggleDictation: { [weak self] in
                     self?.toggleDictation()
@@ -227,6 +228,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // KNOT-HOOK: start scheduled temporary memory cleanup and ensure panel is visible for debug cleanup snapshots
+        appState.knotCleanupController.onDebugBannerShown = { [weak self] in
+            guard let self else { return }
+            if !self.isPanelVisible {
+                self.showPanel()
+            }
+        }
+        appState.knotCleanupController.start()
+
         escapeMonitor.onTap = { [weak self] in
             guard let self else { return }
             // KNOT-HOOK: in Find mode, Esc handles editing/supplement cancel or delete confirmation without hiding the panel
@@ -282,7 +292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     (1.0, "find-0-capture", {}),
                     (2.5, "find-1-recent", { find.enter() }),
                     (4.0, "find-2-query", { find.query = findQuery }),
-                    (5.5, "find-3-back", { find.leave() }),
+                    (5.5, "find-3-important", { find.query = ""; find.selectImportant() }), // KNOT-HOOK (debug)
+                    (7.0, "find-4-back", { find.leave() }),
                 ]
                 for (delay, label, action) in steps {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {

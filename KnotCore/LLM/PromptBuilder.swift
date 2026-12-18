@@ -19,6 +19,7 @@ public struct PromptContext: Equatable, Sendable {
     public let timeZone: TimeZone
     public let forceDraft: Bool
     public let maxQuestions: Int
+    public let allowTemporary: Bool
 
     public init(
         rawInput: String,
@@ -28,7 +29,8 @@ public struct PromptContext: Equatable, Sendable {
         currentDate: Date,
         timeZone: TimeZone = .current,
         forceDraft: Bool = false,
-        maxQuestions: Int = 3
+        maxQuestions: Int = 3,
+        allowTemporary: Bool = true
     ) {
         self.rawInput = rawInput
         self.qaHistory = qaHistory
@@ -38,6 +40,7 @@ public struct PromptContext: Equatable, Sendable {
         self.timeZone = timeZone
         self.forceDraft = forceDraft
         self.maxQuestions = max(1, maxQuestions)
+        self.allowTemporary = allowTemporary
     }
 }
 
@@ -141,6 +144,25 @@ public enum PromptBuilder {
             """
         }
 
+        let importanceRule: String
+        if context.allowTemporary {
+            importanceRule = """
+            8. 重要性（importance）：按内容选择 `high`、`normal` 或 `low`。
+               - `high`：决策、经验教训或踩坑结论、长期规范和配置说明、关键资料；
+               - `low`：时效性很强、过期就没用的琐事，例如取件码、一次性链接、当天的临时安排、已经办完的事；
+               - 其余一律给 `normal`，拿不准也给 `normal`；
+               - 凭证线索、人名或联系方式、决策、包含待办的内容，禁止给 `low`。
+               (English rule: Set `importance` to `high`, `normal`, or `low`. Use `high` for decisions, lessons learned/troubleshooting conclusions, long-term norms/configurations, and key reference material; use `low` only for short-lived ephemera useless after expiration such as pickup codes, one-time links, same-day errands, or already-finished trivia; default everything else or uncertain items to `normal`. Never assign `low` to credentials/clues, people's names or contact info, decisions, or anything containing to-dos.)
+            """
+        } else {
+            importanceRule = """
+            8. 重要性（importance）：只允许在 `high` 和 `normal` 中二选一。
+               - `high`：决策、经验教训或踩坑结论、长期规范和配置说明、关键资料；
+               - 其余一律给 `normal`，拿不准也给 `normal`。
+               (English rule: Choose `importance` from `high` or `normal` only. Use `high` for decisions, lessons learned/troubleshooting conclusions, long-term norms/configurations, and key reference material; use `normal` for everything else or uncertain items.)
+            """
+        }
+
         return """
         你是个人记忆整理助手「结绳（Knot）」。你的任务是将用户输入的零散记录整理成结构化 Markdown 记忆，或在缺少关键信息时提出简短反问。
 
@@ -155,6 +177,7 @@ public enum PromptBuilder {
         6. 语言与格式：输出语言跟随用户输入语言；只输出一个合法 JSON 对象，不要输出任何额外说明或 Markdown 代码围栏。
         7. 待办复选框（Tasks）：只有用户明确打算去做的动作，才写成 `- [ ] ` 复选框；能确定具体日期时，在行尾加 ` 📅 YYYY-MM-DD`（"明天""下周三"这类相对说法按上面的"当前时间"换算成具体日期）；想法、以后可能、建议、灵感，都不写成复选框。
            (English rule: Only format concrete actions the user explicitly intends to do as `- [ ] ` checkboxes; append ` 📅 YYYY-MM-DD` at the end of the line when a specific date is known, resolving relative dates such as "tomorrow" or "next Wednesday" from the current time above; never use checkboxes for ideas, maybes, suggestions, or inspirations.)
+        \(importanceRule)
 
         \(forceDraftRule)
 
@@ -168,7 +191,7 @@ public enum PromptBuilder {
         - 需要反问时：
           {"action":"ask","questions":["具体问题1","具体问题2"]}
         - 可以起草时：
-          {"action":"draft","title":"简洁标题","category":"现有类目名","suggested_new_category":null,"tags":["标签1","标签2"],"summary":"一句话摘要","body":"整理后的正文（Markdown）"}
+          {"action":"draft","title":"简洁标题","category":"现有类目名","suggested_new_category":null,"tags":["标签1","标签2"],"summary":"一句话摘要","importance":"normal","body":"整理后的正文（Markdown）"}
         """
     }
 

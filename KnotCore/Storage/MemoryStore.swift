@@ -103,8 +103,8 @@ public enum MemoryUpdateError: Error, LocalizedError, Equatable, Sendable {
 /// Manages saving, naming, deduplicating, attachment import, and reading Markdown memories.
 public final class MemoryStore: @unchecked Sendable {
     public let rootDirectory: URL
-    private let fileManager: FileManager
-    private let now: @Sendable () -> Date
+    let fileManager: FileManager
+    let now: @Sendable () -> Date
     public let timeZone: TimeZone
     private let randomHex: @Sendable () -> String
 
@@ -390,6 +390,8 @@ public final class MemoryStore: @unchecked Sendable {
         newTitle: String,
         newBody: String,
         newSummary: String? = nil,
+        extendTemporaryExpiry: Bool = false,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
         indexBuilder: IndexBuilder? = nil
@@ -419,7 +421,16 @@ public final class MemoryStore: @unchecked Sendable {
             if let newSummary {
                 note.summary = newSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            note.updated = now()
+            let timestamp = now()
+            note.updated = timestamp
+            if extendTemporaryExpiry {
+                note = MemoryImportancePolicy.extendingExpiry(
+                    of: note,
+                    now: timestamp,
+                    retentionDays: retentionDays,
+                    timeZone: timeZone
+                )
+            }
 
             var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
             if !markdown.hasSuffix("\n") {
@@ -454,6 +465,7 @@ public final class MemoryStore: @unchecked Sendable {
         taskIndex: Int,
         expectedText: String,
         done: Bool,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
         indexBuilder: IndexBuilder? = nil
@@ -482,10 +494,72 @@ public final class MemoryStore: @unchecked Sendable {
             expectedBody: existingNote.body,
             newTitle: existingNote.title,
             newBody: updatedBody,
+            extendTemporaryExpiry: true,
+            retentionDays: retentionDays,
             taxonomy: taxonomy,
             language: language,
             indexBuilder: indexBuilder
         )
+    }
+
+    /// Updates a memory's importance level in place (setting or clearing `expires` accordingly),
+    /// refreshes `updated`, and rebuilds `INDEX.md` and `AGENTS.md`.
+    public func setImportanceAndRebuildIndex(
+        relativePath: String,
+        importance: MemoryImportance,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> UpdateMemoryResult {
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            guard fileManager.fileExists(atPath: noteURL.path) else {
+                throw MemoryTrashError.notFound(relativePath)
+            }
+
+            let content = try String(contentsOf: noteURL, encoding: .utf8)
+            let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                ?? Date(timeIntervalSince1970: 0)
+            var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+
+            let timestamp = now()
+            note = MemoryImportancePolicy.applying(
+                importance,
+                to: note,
+                now: timestamp,
+                retentionDays: retentionDays,
+                timeZone: timeZone
+            )
+            note.updated = timestamp
+
+            var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
+            if !markdown.hasSuffix("\n") {
+                markdown += "\n"
+            }
+            try markdown.write(to: noteURL, atomically: true, encoding: .utf8)
+
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            } catch {
+                capturedIndexError = error
+            }
+
+            return UpdateMemoryResult(
+                note: note,
+                fileURL: noteURL,
+                relativePath: relativePath,
+                indexError: capturedIndexError
+            )
+        }
     }
 
     private static func bodiesMatch(_ diskBody: String, expected: String) -> Bool {
@@ -506,7 +580,7 @@ public final class MemoryStore: @unchecked Sendable {
 
     /// Accepts only `<category>/<file>.md` inside the root: no `..`, no absolute paths, not the
     /// root-level INDEX.md / AGENTS.md, not inside `assets/` or hidden folders.
-    private func validatedMemoryURL(relativePath: String) throws -> URL {
+    func validatedMemoryURL(relativePath: String) throws -> URL {
         let rel = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 2,
@@ -517,8 +591,13 @@ public final class MemoryStore: @unchecked Sendable {
               parts[1].lowercased().hasSuffix(".md") else {
             throw MemoryTrashError.invalidPath(relativePath)
         }
-        let url = rootDirectory.appendingPathComponent(rel, isDirectory: false).standardizedFileURL
+        // Build the child from the already-standardized root: standardizing strips a leading
+        // "/private" only for paths that exist, so a not-yet-existing target (e.g. restoring from
+        // the archive) would otherwise keep "/private" and fail the prefix check.
         let canonicalRoot = rootDirectory.standardizedFileURL.path
+        let url = URL(fileURLWithPath: canonicalRoot, isDirectory: true)
+            .appendingPathComponent(rel, isDirectory: false)
+            .standardizedFileURL
         guard url.path.hasPrefix(canonicalRoot + "/") else {
             throw MemoryTrashError.invalidPath(relativePath)
         }
@@ -606,7 +685,8 @@ public final class MemoryStore: @unchecked Sendable {
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
         source: String = "knot",
-        includeRawRecord: Bool = true
+        includeRawRecord: Bool = true,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays
     ) throws -> SavedMemoryResult {
         let timestamp = now()
         let target = resolveSaveTarget(
@@ -626,7 +706,7 @@ public final class MemoryStore: @unchecked Sendable {
         let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveSource = trimmedSource.isEmpty ? "knot" : trimmedSource
 
-        let note = MemoryNote(
+        let baseNote = MemoryNote(
             id: generateID(date: timestamp),
             title: target.effectiveTitle,
             category: target.resolvedCategory,
@@ -638,6 +718,13 @@ public final class MemoryStore: @unchecked Sendable {
             model: effectiveModel,
             source: effectiveSource,
             body: renderedBody
+        )
+        let note = MemoryImportancePolicy.applying(
+            draft.importance,
+            to: baseNote,
+            now: timestamp,
+            retentionDays: retentionDays,
+            timeZone: timeZone
         )
 
         var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
@@ -658,6 +745,7 @@ public final class MemoryStore: @unchecked Sendable {
         language: ResolvedLanguage = .zhHans,
         source: String = "knot",
         includeRawRecord: Bool = true,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
         indexBuilder: IndexBuilder? = nil
     ) throws -> SaveAndReindexResult {
         let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
@@ -667,7 +755,8 @@ public final class MemoryStore: @unchecked Sendable {
                 taxonomy: taxonomy,
                 language: language,
                 source: source,
-                includeRawRecord: includeRawRecord
+                includeRawRecord: includeRawRecord,
+                retentionDays: retentionDays
             )
             let builder = indexBuilder ?? IndexBuilder(
                 rootDirectory: rootDirectory,
@@ -764,9 +853,9 @@ public final class MemoryStore: @unchecked Sendable {
             .map(\.key)
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Internal / Private Helpers
 
-    private func loadAllRawMarkdownContents() throws -> [String] {
+    func loadAllRawMarkdownContents() throws -> [String] {
         guard fileManager.fileExists(atPath: rootDirectory.path) else {
             return []
         }

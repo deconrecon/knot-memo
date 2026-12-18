@@ -116,6 +116,11 @@ struct KnotFindView: View {
             guard !findController.results.isEmpty || findController.hasQuery else { return nil }
             return settings.tf(.findTodoCount, findController.results.count)
         }
+        // KNOT-HOOK: Important view count header
+        if findController.showsImportantOnly {
+            guard !findController.results.isEmpty || findController.hasQuery else { return nil }
+            return settings.tf(.findResultCount, findController.results.count)
+        }
         if findController.hasQuery {
             return settings.tf(.findResultCount, findController.results.count)
         }
@@ -134,12 +139,14 @@ struct KnotFindView: View {
                     categoryButton(title: categoryName, category: categoryName)
                 }
 
-                // KNOT-HOOK: separator + To-Do filter item
+                // KNOT-HOOK: separator + To-Do and Important filter items
                 Rectangle()
                     .fill(theme.line)
                     .frame(width: 1, height: 14)
 
                 todoFilterButton
+
+                importantFilterButton
             }
             .padding(.horizontal, 20)
         }
@@ -147,7 +154,9 @@ struct KnotFindView: View {
     }
 
     private func categoryButton(title: String, category: String?) -> some View {
-        let isSelected = !findController.showsTodosOnly && (findController.selectedCategory == category)
+        let isSelected = !findController.showsTodosOnly
+            && !findController.showsImportantOnly
+            && (findController.selectedCategory == category)
         return Button(action: {
             findController.selectCategory(category)
         }) {
@@ -181,6 +190,26 @@ struct KnotFindView: View {
         .buttonStyle(.plain)
     }
 
+    // KNOT-HOOK: "★ 重要" filter button matching To-Do filter styling
+    private var importantFilterButton: some View {
+        let isSelected = findController.showsImportantOnly
+        return Button(action: {
+            findController.selectImportant()
+        }) {
+            HStack(spacing: 3) {
+                Text(verbatim: "★")
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                Text(settings.t(.importanceHigh))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isSelected ? theme.text : theme.text2)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Body Content
 
     @ViewBuilder
@@ -197,6 +226,8 @@ struct KnotFindView: View {
             compactMessageBody(settings.t(.findEmptyVaultMessage))
         } else if findController.showsTodosOnly {
             compactMessageBody(settings.t(.findEmptyTodosMessage))
+        } else if findController.showsImportantOnly {
+            compactMessageBody(settings.t(.findEmptyImportantMessage))
         } else {
             compactMessageBody(settings.t(.findEmptyCategoryMessage))
         }
@@ -276,7 +307,47 @@ struct KnotFindView: View {
         let snippetHighlightWeight: Font.Weight = isClearSelected ? .bold : .regular
 
         let dateColor: Color = isClearSelected ? Color.white.opacity(0.85) : theme.text2
-        let dateText = Self.shortDateFormatter.string(from: result.created)
+        let dateText: String = {
+            if result.importance == .low,
+               let remainingDays = findController.remainingDaysUntilExpiry(for: result.expires),
+               remainingDays <= 7 {
+                if remainingDays < 0 {
+                    // KNOT-HOOK: overdue but protected (open to-dos, references) — not "today"
+                    return settings.t(.findExpiredLabel)
+                }
+                if remainingDays == 0 {
+                    return settings.t(.findExpiresToday)
+                }
+                return settings.tf(.findExpiresInDays, remainingDays)
+            }
+            return Self.shortDateFormatter.string(from: result.created)
+        }()
+
+        let titleAttributed: AttributedString = {
+            let bodyTitle = highlightedAttributedString(
+                result.title,
+                terms: terms,
+                baseColor: titleBaseColor,
+                highlightColor: titleHighlightColor,
+                fontSize: 13.5,
+                baseWeight: .semibold,
+                highlightWeight: titleHighlightWeight
+            )
+            switch result.importance {
+            case .high:
+                var prefix = AttributedString("★ ")
+                prefix.foregroundColor = isClearSelected ? .white : theme.accent
+                prefix.font = .system(size: 13.5, weight: .semibold)
+                return prefix + bodyTitle
+            case .low:
+                var prefix = AttributedString("⏳ ")
+                prefix.foregroundColor = titleBaseColor
+                prefix.font = .system(size: 13.5, weight: .semibold)
+                return prefix + bodyTitle
+            case .normal:
+                return bodyTitle
+            }
+        }()
 
         let rowFill: Color = {
             guard isSelected else { return .clear }
@@ -285,17 +356,7 @@ struct KnotFindView: View {
 
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(
-                    highlightedAttributedString(
-                        result.title,
-                        terms: terms,
-                        baseColor: titleBaseColor,
-                        highlightColor: titleHighlightColor,
-                        fontSize: 13.5,
-                        baseWeight: .semibold,
-                        highlightWeight: titleHighlightWeight
-                    )
-                )
+                Text(titleAttributed)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -368,6 +429,23 @@ struct KnotFindView: View {
                 findController.select(index: index)
                 findController.beginSupplementSelected()
             }
+            Menu(settings.t(.findActionImportance)) {
+                let currentImportance = findController.entry(for: result.relativePath)?.note.importance ?? result.importance
+                ForEach([MemoryImportance.high, .normal, .low], id: \.self) { level in
+                    Toggle(
+                        importanceMenuTitle(for: level),
+                        isOn: Binding(
+                            get: { currentImportance == level },
+                            set: { isOn in
+                                guard isOn || currentImportance != level else { return }
+                                findController.select(index: index)
+                                findController.setImportance(level, for: result.relativePath)
+                            }
+                        )
+                    )
+                }
+            }
+            .disabled(findController.isBusyWithNote)
             Button(settings.t(.findActionCopyBody)) {
                 findController.select(index: index)
                 findController.copySelectedBody()
@@ -629,6 +707,17 @@ struct KnotFindView: View {
         .id("supplement-\(supplementState.relativePath)")
     }
 
+    private func importanceMenuTitle(for importance: MemoryImportance) -> String {
+        switch importance {
+        case .high:
+            return settings.t(.importanceHigh)
+        case .normal:
+            return settings.t(.importanceNormal)
+        case .low:
+            return settings.t(.importanceLow)
+        }
+    }
+
     private func buildMetadataLine(note: MemoryNote, formattedDate: String) -> String {
         var parts: [String] = []
         let trimmedCategory = note.category.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -639,6 +728,18 @@ struct KnotFindView: View {
             parts.append(note.tags.map { "#\($0)" }.joined(separator: " "))
         }
         parts.append(settings.tf(.findMetaCreatedAt, formattedDate))
+        switch note.importance {
+        case .high:
+            parts.append(settings.t(.importanceHighChip))
+        case .low:
+            if let expires = note.expires?.trimmingCharacters(in: .whitespacesAndNewlines), !expires.isEmpty {
+                parts.append(settings.tf(.findMetaTemporaryExpires, expires))
+            } else {
+                parts.append(settings.t(.importanceLow))
+            }
+        case .normal:
+            break
+        }
         return parts.joined(separator: " · ")
     }
 

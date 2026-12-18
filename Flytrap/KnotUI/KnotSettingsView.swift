@@ -432,6 +432,61 @@ struct KnotSettingsView: View {
                 .padding(.horizontal, 4)
                 .padding(.top, 6)
         }
+
+        // Temporary memories group
+        KnotSettingsGroup(title: settings.t(.settingsSectionTemporary)) {
+            KnotSettingsRow(
+                title: settings.t(.settingsAutoArchiveTemporary),
+                showDivider: true,
+                subtitle: {
+                    KnotSettingsRowSubtitle(text: settings.t(.settingsAutoArchiveTemporaryHint))
+                },
+                control: {
+                    KnotSettingsToggle(
+                        accessibilityLabel: settings.t(.settingsAutoArchiveTemporary),
+                        isOn: $settings.config.autoArchiveTemporary
+                    )
+                }
+            )
+
+            KnotSettingsRow(
+                title: settings.t(.settingsTemporaryRetentionDays),
+                showDivider: true,
+                subtitle: {
+                    KnotSettingsRowSubtitle(text: settings.t(.settingsTemporaryRetentionDaysHint))
+                },
+                control: {
+                    KnotSettingsPopUpButton(
+                        title: settings.tf(.settingsDaysValue, settings.config.clampedTemporaryRetentionDays),
+                        accessibilityLabel: settings.t(.settingsTemporaryRetentionDays),
+                        items: retentionDaysMenuItems
+                    )
+                }
+            )
+
+            KnotSettingsRow(
+                title: settings.t(.settingsAllowAITemporary),
+                showDivider: true,
+                control: {
+                    KnotSettingsToggle(
+                        accessibilityLabel: settings.t(.settingsAllowAITemporary),
+                        isOn: $settings.config.allowAITemporary
+                    )
+                }
+            )
+
+            KnotSettingsRow(
+                title: settings.t(.settingsArchiveFolder),
+                control: {
+                    KnotSettingsButton(
+                        title: settings.t(.findActionOpen),
+                        disabled: displayedRootPath == nil
+                    ) {
+                        openArchiveFolder()
+                    }
+                }
+            )
+        }
     }
 
     @ViewBuilder
@@ -928,6 +983,19 @@ struct KnotSettingsView: View {
         }
     }
 
+    private var retentionDaysMenuItems: [KnotSettingsMenuItem] {
+        let current = settings.config.clampedTemporaryRetentionDays
+        return MemoryImportancePolicy.allowedRetentionDays.map { days in
+            .option(
+                title: settings.tf(.settingsDaysValue, days),
+                isSelected: current == days,
+                action: {
+                    settings.config.temporaryRetentionDays = days
+                }
+            )
+        }
+    }
+
     private var maxGrillRoundsBinding: Binding<Int> {
         Binding(
             get: { settings.config.clampedMaxGrillRounds },
@@ -989,6 +1057,13 @@ struct KnotSettingsView: View {
             indexStatusMessage = nil
             categoryErrorMessage = nil
         }
+    }
+
+    private func openArchiveFolder() {
+        guard debugPreview == nil, let rootURL = settings.rootDirectoryURL else { return }
+        let archiveURL = MemoryStore(rootDirectory: rootURL).archiveDirectoryURL
+        try? FileManager.default.createDirectory(at: archiveURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(archiveURL)
     }
 
     private func performRebuildIndex() {

@@ -98,6 +98,25 @@ public final class IndexBuilder: @unchecked Sendable {
         dateFormatter.timeZone = timeZone
         dateFormatter.dateFormat = "yyyy-MM-dd"
 
+        let importantEntries = entries
+            .filter { $0.note.importance == .high }
+            .sorted { lhs, rhs in
+                if lhs.note.created != rhs.note.created {
+                    return lhs.note.created > rhs.note.created
+                }
+                return lhs.relativePath > rhs.relativePath
+            }
+            .prefix(20)
+
+        if !importantEntries.isEmpty {
+            lines.append("## \(L10n.indexImportantHeading.text(language))")
+            lines.append("")
+            for item in importantEntries {
+                lines.append(renderIndexRow(for: item, dateFormatter: dateFormatter, language: language))
+            }
+            lines.append("")
+        }
+
         for category in orderedCategories {
             guard let items = grouped[category], !items.isEmpty else { continue }
             lines.append("## \(category)")
@@ -111,34 +130,51 @@ public final class IndexBuilder: @unchecked Sendable {
             }
 
             for item in sortedItems {
-                let dateText = dateFormatter.string(from: item.note.created)
-                let linkPath = item.relativePath.replacingOccurrences(of: " ", with: "%20")
-                let safeTitle = item.note.title
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                var row = "- \(dateText) [\(safeTitle)](\(linkPath))"
-
-                if !item.note.tags.isEmpty {
-                    let tagsText = item.note.tags.map { "#\($0)" }.joined(separator: " ")
-                    row += " \(tagsText)"
-                }
-
-                let summaryText = item.note.summary
-                    .replacingOccurrences(of: "\r\n", with: " ")
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !summaryText.isEmpty {
-                    row += " — \(summaryText)"
-                }
-
-                lines.append(row)
+                lines.append(renderIndexRow(for: item, dateFormatter: dateFormatter, language: language))
             }
 
             lines.append("")
         }
 
         return lines.joined(separator: "\n")
+    }
+
+    private func renderIndexRow(
+        for item: StoredMemoryEntry,
+        dateFormatter: DateFormatter,
+        language: ResolvedLanguage
+    ) -> String {
+        let dateText = dateFormatter.string(from: item.note.created)
+        let linkPath = item.relativePath.replacingOccurrences(of: " ", with: "%20")
+        let safeTitle = item.note.title
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = item.note.importance == .high ? "★ \(safeTitle)" : safeTitle
+
+        var row = "- \(dateText) [\(displayTitle)](\(linkPath))"
+
+        if !item.note.tags.isEmpty {
+            let tagsText = item.note.tags.map { "#\($0)" }.joined(separator: " ")
+            row += " \(tagsText)"
+        }
+
+        let summaryText = item.note.summary
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summaryText.isEmpty {
+            row += " — \(summaryText)"
+        }
+
+        if item.note.importance == .low {
+            if let expires = item.note.expires?.trimmingCharacters(in: .whitespacesAndNewlines), !expires.isEmpty {
+                row += L10n.indexTemporaryExpiresSuffix.formatted(language, expires)
+            } else {
+                row += L10n.indexTemporarySuffix.text(language)
+            }
+        }
+
+        return row
     }
 
     public func renderAgentsManagedBlock(
@@ -178,17 +214,20 @@ public final class IndexBuilder: @unchecked Sendable {
         - `status`：`organized` 表示已由 AI 整理并经用户确认；`raw` 表示原样保存、未经 AI 整理
         - `model`：参与整理的模型名称（`raw` 记录可为空）
         - `source`：来源标识（固定为 `knot`）
+        - `importance`：重要程度，取值为 `high`（重要记忆）、`normal`（普通记忆，默认）或 `low`（临时记忆）
+        - `expires`：临时记忆的到期日期（`YYYY-MM-DD`，仅 `importance: low` 时存在）
 
         ## 两步查找法（推荐）
         1. **先定位**：先读取 `INDEX.md`，按类目、标题、标签和摘要筛选候选文件；或直接对各子目录的 frontmatter（`tags`/`title`/`category`）做关键词检索。
         2. **再细读**：只打开命中的具体 Markdown 文件（同时留意文末 `## 原始记录` / `## Original Record` 中的原话与问答），避免一次性扫描全部文件浪费上下文。
+        3. **参考优先级**：优先参考 `INDEX.md` 顶部的 `★ 重要记忆` 与 `importance: high` 条目；不要把 `importance: low` 的临时记忆当作长期事实；忽略 `.knot/archive/`（那里是到期归档的临时记忆）。
 
         ## 权限约束
         - **默认只读**：外部 AI Agent 对本记忆库默认只有只读权限。除非用户明确指令，禁止新建、修改、重命名或删除此目录下的任何记忆文件或索引文件。
 
         ---
 
-        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it.
+        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`, `importance`, `expires`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Prioritize `★ Important` (`importance: high`) notes, do not treat temporary notes (`importance: low`, with `expires`) as long-term facts, and ignore `.knot/archive/` (archived expired temporary memories). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it.
         """
     }
 

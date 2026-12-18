@@ -65,9 +65,10 @@ final class KnotFindController: ObservableObject {
     @Published var selectedCategory: String? = nil {
         didSet {
             guard !isApplyingDebugState, !isMutatingFilter, oldValue != selectedCategory else { return }
-            if showsTodosOnly {
+            if showsTodosOnly || showsImportantOnly {
                 isMutatingFilter = true
                 showsTodosOnly = false
+                showsImportantOnly = false
                 isMutatingFilter = false
             }
             cancelPendingDelete()
@@ -76,13 +77,30 @@ final class KnotFindController: ObservableObject {
             }
         }
     }
-    // KNOT-HOOK: To-Do filter mutually exclusive with category selection
+    // KNOT-HOOK: To-Do filter mutually exclusive with category and important selection
     @Published var showsTodosOnly: Bool = false {
         didSet {
             guard !isApplyingDebugState, !isMutatingFilter, oldValue != showsTodosOnly else { return }
-            if showsTodosOnly && selectedCategory != nil {
+            if showsTodosOnly && (selectedCategory != nil || showsImportantOnly) {
                 isMutatingFilter = true
                 selectedCategory = nil
+                showsImportantOnly = false
+                isMutatingFilter = false
+            }
+            cancelPendingDelete()
+            if isActive {
+                scheduleSearch(debounced: false, preserveSelectionPath: false)
+            }
+        }
+    }
+    // KNOT-HOOK: Important filter mutually exclusive with category and To-Do selection
+    @Published var showsImportantOnly: Bool = false {
+        didSet {
+            guard !isApplyingDebugState, !isMutatingFilter, oldValue != showsImportantOnly else { return }
+            if showsImportantOnly && (selectedCategory != nil || showsTodosOnly) {
+                isMutatingFilter = true
+                selectedCategory = nil
+                showsTodosOnly = false
                 isMutatingFilter = false
             }
             cancelPendingDelete()
@@ -141,6 +159,7 @@ final class KnotFindController: ObservableObject {
     private var isSavingEdit: Bool = false
     private var isAppendingSupplement: Bool = false
     private var togglingPaths: Set<String> = []
+    private var updatingImportancePaths: Set<String> = []
     private var preferredIndexAfterReload: Int? = nil
     private var preferredSelectionPathAfterReload: String? = nil
     private var rootDirectoryObserver: AnyCancellable?
@@ -197,12 +216,50 @@ final class KnotFindController: ObservableObject {
         isEditing || isSupplementing
     }
 
+    /// Relative path of the memory currently being edited or supplemented, excluded from scheduled cleanup.
+    var busyRelativePath: String? {
+        editState?.relativePath ?? supplementState?.relativePath
+    }
+
     var hasUnsavedEdits: Bool {
         editState?.hasChanges ?? false
     }
 
     var effectiveTodayString: String {
         debugTodayString ?? MemoryTasks.formatDate(Date())
+    }
+
+    /// Computes calendar days from `effectiveTodayString` until `expires` (`yyyy-MM-dd`).
+    func remainingDaysUntilExpiry(for expires: String?) -> Int? {
+        guard let rawExpires = expires,
+              let canonicalExpires = MemoryImportancePolicy.canonicalDateString(rawExpires),
+              let canonicalToday = MemoryImportancePolicy.canonicalDateString(effectiveTodayString) else {
+            return nil
+        }
+        return Self.calendarDayDifference(from: canonicalToday, to: canonicalExpires)
+    }
+
+    private static let canonicalDateFormatter: DateFormatter = {
+        var calendar = Calendar(identifier: .gregorian)
+        let utc = TimeZone(secondsFromGMT: 0) ?? .current
+        calendar.timeZone = utc
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = utc
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        return formatter
+    }()
+
+    private static func calendarDayDifference(from startDay: String, to endDay: String) -> Int? {
+        guard let startDate = canonicalDateFormatter.date(from: startDay),
+              let endDate = canonicalDateFormatter.date(from: endDay) else {
+            return nil
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        return calendar.dateComponents([.day], from: startDate, to: endDate).day
     }
 
     var selectedResult: MemorySearchResult? {
@@ -305,10 +362,11 @@ final class KnotFindController: ObservableObject {
 
     func selectCategory(_ category: String?) {
         guard !isBusyWithNote else { return }
-        let needsUpdate = (selectedCategory != category) || showsTodosOnly
+        let needsUpdate = (selectedCategory != category) || showsTodosOnly || showsImportantOnly
         guard needsUpdate else { return }
         isMutatingFilter = true
         showsTodosOnly = false
+        showsImportantOnly = false
         selectedCategory = category
         isMutatingFilter = false
         cancelPendingDelete()
@@ -317,12 +375,27 @@ final class KnotFindController: ObservableObject {
         }
     }
 
-    // KNOT-HOOK: enable To-Do filter and clear category filter
+    // KNOT-HOOK: enable To-Do filter and clear category and important filters
     func selectTodos() {
         guard !isBusyWithNote, !showsTodosOnly else { return }
         isMutatingFilter = true
         selectedCategory = nil
+        showsImportantOnly = false
         showsTodosOnly = true
+        isMutatingFilter = false
+        cancelPendingDelete()
+        if isActive {
+            scheduleSearch(debounced: false, preserveSelectionPath: false)
+        }
+    }
+
+    // KNOT-HOOK: enable Important filter and clear category and To-Do filters
+    func selectImportant() {
+        guard !isBusyWithNote, !showsImportantOnly else { return }
+        isMutatingFilter = true
+        selectedCategory = nil
+        showsTodosOnly = false
+        showsImportantOnly = true
         isMutatingFilter = false
         cancelPendingDelete()
         if isActive {
@@ -364,6 +437,89 @@ final class KnotFindController: ObservableObject {
         showToast(settingsStore.t(.findCopiedPath), isError: false)
     }
 
+    // KNOT-HOOK: update one memory's importance level in place without losing selection
+    func setImportance(_ importance: MemoryImportance, for relativePath: String) {
+        guard !isBusyWithNote, !updatingImportancePaths.contains(relativePath) else { return }
+        guard let entry = snapshotByRelativePath[relativePath] else { return }
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+
+        let taxonomySnapshot = settingsStore.taxonomy
+        let languageSnapshot = settingsStore.resolvedLanguage
+        let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
+        updatingImportancePaths.insert(relativePath)
+
+        Task { [weak self] in
+            let outcome: Result<UpdateMemoryResult, Error> = await Task.detached(priority: .userInitiated) {
+                let store = MemoryStore(rootDirectory: rootURL)
+                return Result {
+                    try store.setImportanceAndRebuildIndex(
+                        relativePath: relativePath,
+                        importance: importance,
+                        retentionDays: retentionDays,
+                        taxonomy: taxonomySnapshot,
+                        language: languageSnapshot
+                    )
+                }
+            }.value
+
+            guard let self else { return }
+            self.updatingImportancePaths.remove(relativePath)
+
+            switch outcome {
+            case .success(let updateResult):
+                let updatedEntry = StoredMemoryEntry(
+                    relativePath: entry.relativePath,
+                    categoryFolder: entry.categoryFolder,
+                    note: updateResult.note
+                )
+                if let idx = self.snapshot.firstIndex(where: { $0.relativePath == relativePath }) {
+                    self.snapshot[idx] = updatedEntry
+                }
+                self.snapshotByRelativePath[relativePath] = updatedEntry
+                if let resultIdx = self.results.firstIndex(where: { $0.relativePath == relativePath }) {
+                    let old = self.results[resultIdx]
+                    self.results[resultIdx] = MemorySearchResult(
+                        relativePath: old.relativePath,
+                        title: old.title,
+                        category: old.category,
+                        tags: old.tags,
+                        summary: old.summary,
+                        created: old.created,
+                        snippet: old.snippet,
+                        score: old.score,
+                        importance: updateResult.note.importance,
+                        expires: updateResult.note.expires
+                    )
+                }
+                if updateResult.indexError != nil {
+                    self.showToast(self.settingsStore.t(.findEditSavedIndexFailedToast), isError: true)
+                } else {
+                    let message: String
+                    switch updateResult.note.importance {
+                    case .high:
+                        message = self.settingsStore.t(.findImportanceSetHighToast)
+                    case .normal:
+                        message = self.settingsStore.t(.findImportanceSetNormalToast)
+                    case .low:
+                        let expiresText = updateResult.note.expires
+                            ?? MemoryImportancePolicy.expiresString(from: Date(), retentionDays: retentionDays)
+                        message = self.settingsStore.tf(.findImportanceSetLowToast, expiresText)
+                    }
+                    self.showToast(message, isError: false)
+                }
+
+            case .failure(let error):
+                self.showToast(
+                    self.settingsStore.tf(.errorSaveFailed, error.localizedDescription),
+                    isError: true
+                )
+            }
+        }
+    }
+
     // KNOT-HOOK: toggle one checkbox in preview and replace the snapshot entry in place without re-searching
     func toggleTask(_ task: MemoryTask, in relativePath: String) {
         guard !isBusyWithNote, !togglingPaths.contains(relativePath) else { return }
@@ -375,6 +531,7 @@ final class KnotFindController: ObservableObject {
 
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
+        let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
         let targetDone = !task.isDone
         togglingPaths.insert(relativePath)
 
@@ -387,6 +544,7 @@ final class KnotFindController: ObservableObject {
                         taskIndex: task.index,
                         expectedText: task.text,
                         done: targetDone,
+                        retentionDays: retentionDays,
                         taxonomy: taxonomySnapshot,
                         language: languageSnapshot
                     )
@@ -407,6 +565,21 @@ final class KnotFindController: ObservableObject {
                     self.snapshot[idx] = updatedEntry
                 }
                 self.snapshotByRelativePath[relativePath] = updatedEntry
+                if let resultIdx = self.results.firstIndex(where: { $0.relativePath == relativePath }) {
+                    let old = self.results[resultIdx]
+                    self.results[resultIdx] = MemorySearchResult(
+                        relativePath: old.relativePath,
+                        title: old.title,
+                        category: old.category,
+                        tags: old.tags,
+                        summary: old.summary,
+                        created: old.created,
+                        snippet: old.snippet,
+                        score: old.score,
+                        importance: updateResult.note.importance,
+                        expires: updateResult.note.expires
+                    )
+                }
                 if updateResult.indexError != nil {
                     self.showToast(self.settingsStore.t(.findEditSavedIndexFailedToast), isError: true)
                 }
@@ -490,6 +663,7 @@ final class KnotFindController: ObservableObject {
         clearPendingDiscardEditConfirmation(clearHintToast: true)
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
+        let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
         isSavingEdit = true
 
         Task { [weak self] in
@@ -502,6 +676,8 @@ final class KnotFindController: ObservableObject {
                         newTitle: state.title,
                         newBody: state.body,
                         newSummary: state.summaryOverride,
+                        extendTemporaryExpiry: true,
+                        retentionDays: retentionDays,
                         taxonomy: taxonomySnapshot,
                         language: languageSnapshot
                     )
@@ -734,6 +910,7 @@ final class KnotFindController: ObservableObject {
         clearPendingDiscardSupplementConfirmation(clearHintToast: true)
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
+        let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
         let appendedBody = MemorySupplement.appendVerbatim(
             originalBody: state.originalBody,
             supplement: state.input,
@@ -752,6 +929,8 @@ final class KnotFindController: ObservableObject {
                         expectedBody: state.originalBody,
                         newTitle: state.originalTitle,
                         newBody: appendedBody,
+                        extendTemporaryExpiry: true,
+                        retentionDays: retentionDays,
                         taxonomy: taxonomySnapshot,
                         language: languageSnapshot
                     )
@@ -1047,6 +1226,7 @@ final class KnotFindController: ObservableObject {
         let currentQuery = trimmedQuery
         let currentCategory = selectedCategory
         let todosOnly = showsTodosOnly
+        let importantOnly = showsImportantOnly
         let targetSelectedPath = preferredSelectionPath ?? (preserveSelectionPath ? selectedResult?.relativePath : nil)
 
         searchTask = Task { [weak self] in
@@ -1062,6 +1242,23 @@ final class KnotFindController: ObservableObject {
                         in: snapshotCopy,
                         limit: KnotFindController.maxSearchResults
                     )
+                }
+                if importantOnly {
+                    if currentQuery.isEmpty {
+                        return MemorySearch.recent(
+                            limit: KnotFindController.maxSearchResults,
+                            category: nil,
+                            importance: .high,
+                            in: snapshotCopy
+                        )
+                    }
+                    let queryObj = MemorySearchQuery(
+                        text: currentQuery,
+                        limit: KnotFindController.maxSearchResults,
+                        category: nil,
+                        importance: .high
+                    )
+                    return MemorySearch.search(queryObj, in: snapshotCopy)
                 }
                 if currentQuery.isEmpty {
                     return MemorySearch.recent(
@@ -1106,7 +1303,7 @@ final class KnotFindController: ObservableObject {
         toastIsError = false
     }
 
-    private func showToast(_ message: String, isError: Bool, duration: TimeInterval? = nil) {
+    func showToast(_ message: String, isError: Bool, duration: TimeInterval? = nil) {
         toastMessage = message
         toastIsError = isError
         toastTimer?.invalidate()
@@ -1126,6 +1323,7 @@ final class KnotFindController: ObservableObject {
         query: String = "",
         selectedCategory: String? = nil,
         showsTodosOnly: Bool = false,
+        showsImportantOnly: Bool = false,
         debugTodayString: String? = nil,
         snapshot: [StoredMemoryEntry] = [],
         results: [MemorySearchResult] = [],
@@ -1159,11 +1357,13 @@ final class KnotFindController: ObservableObject {
         isSavingEdit = false
         isAppendingSupplement = false
         togglingPaths.removeAll()
+        updatingImportancePaths.removeAll()
 
         self.isActive = isActive
         self.query = query
         self.selectedCategory = selectedCategory
         self.showsTodosOnly = showsTodosOnly
+        self.showsImportantOnly = showsImportantOnly
         self.debugTodayString = debugTodayString
         self.snapshot = snapshot
         var lookup: [String: StoredMemoryEntry] = [:]

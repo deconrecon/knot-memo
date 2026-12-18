@@ -1,0 +1,527 @@
+import Foundation
+
+public struct ArchivedAttachmentMove: Codable, Equatable, Sendable {
+    public let from: String
+    public let to: String
+
+    public init(from: String, to: String) {
+        self.from = from
+        self.to = to
+    }
+}
+
+public struct ArchivedMemoryItem: Codable, Equatable, Sendable {
+    public let originalPath: String
+    public let archivedPath: String
+    public let title: String
+
+    public init(originalPath: String, archivedPath: String, title: String) {
+        self.originalPath = originalPath
+        self.archivedPath = archivedPath
+        self.title = title
+    }
+}
+
+public struct ArchiveFailureItem: Codable, Equatable, Sendable {
+    public let originalPath: String
+    public let reason: String
+
+    public init(originalPath: String, reason: String) {
+        self.originalPath = originalPath
+        self.reason = reason
+    }
+}
+
+/// Persistent log record written to `.knot/cleanup-log.json` for each archive run.
+public struct ArchiveLogEntry: Codable, Equatable, Sendable {
+    public let timestamp: Date
+    public let items: [ArchivedMemoryItem]
+    public let attachments: [ArchivedAttachmentMove]
+    public let failures: [ArchiveFailureItem]
+
+    public init(
+        timestamp: Date,
+        items: [ArchivedMemoryItem],
+        attachments: [ArchivedAttachmentMove] = [],
+        failures: [ArchiveFailureItem] = []
+    ) {
+        self.timestamp = timestamp
+        self.items = items
+        self.attachments = attachments
+        self.failures = failures
+    }
+}
+
+/// Result of `MemoryStore.archiveMemoriesAndRebuildIndex`.
+public struct ArchiveRunResult: Sendable {
+    public let timestamp: Date
+    public let items: [ArchivedMemoryItem]
+    public let attachments: [ArchivedAttachmentMove]
+    public let failures: [ArchiveFailureItem]
+    public let indexError: Error?
+
+    public var didRebuildIndex: Bool {
+        indexError == nil
+    }
+
+    public var logEntry: ArchiveLogEntry {
+        ArchiveLogEntry(
+            timestamp: timestamp,
+            items: items,
+            attachments: attachments,
+            failures: failures
+        )
+    }
+
+    public init(
+        timestamp: Date,
+        items: [ArchivedMemoryItem],
+        attachments: [ArchivedAttachmentMove] = [],
+        failures: [ArchiveFailureItem] = [],
+        indexError: Error? = nil
+    ) {
+        self.timestamp = timestamp
+        self.items = items
+        self.attachments = attachments
+        self.failures = failures
+        self.indexError = indexError
+    }
+}
+
+public struct RestoredMemoryItem: Equatable, Sendable {
+    public let archivedPath: String
+    public let restoredPath: String
+    public let title: String
+
+    public init(archivedPath: String, restoredPath: String, title: String) {
+        self.archivedPath = archivedPath
+        self.restoredPath = restoredPath
+        self.title = title
+    }
+}
+
+public struct RestoreFailureItem: Equatable, Sendable {
+    public let path: String
+    public let reason: String
+
+    public init(path: String, reason: String) {
+        self.path = path
+        self.reason = reason
+    }
+}
+
+/// Result of `MemoryStore.restoreArchivedRun`.
+public struct RestoreResult: Sendable {
+    public let items: [RestoredMemoryItem]
+    public let attachments: [ArchivedAttachmentMove]
+    public let failures: [RestoreFailureItem]
+    public let indexError: Error?
+
+    public var didRebuildIndex: Bool {
+        indexError == nil
+    }
+
+    public init(
+        items: [RestoredMemoryItem],
+        attachments: [ArchivedAttachmentMove] = [],
+        failures: [RestoreFailureItem] = [],
+        indexError: Error? = nil
+    ) {
+        self.items = items
+        self.attachments = attachments
+        self.failures = failures
+        self.indexError = indexError
+    }
+}
+
+public extension MemoryStore {
+    static let archiveRelativeRoot = ".knot/archive"
+    static let cleanupLogRelativePath = ".knot/cleanup-log.json"
+    static let maxCleanupLogEntries = 50
+
+    var archiveDirectoryURL: URL {
+        rootDirectory
+            .appendingPathComponent(".knot", isDirectory: true)
+            .appendingPathComponent("archive", isDirectory: true)
+    }
+
+    var cleanupLogFileURL: URL {
+        rootDirectory
+            .appendingPathComponent(".knot", isDirectory: true)
+            .appendingPathComponent("cleanup-log.json", isDirectory: false)
+    }
+
+    /// Reads archived cleanup run records from `.knot/cleanup-log.json` (returns `[]` if absent).
+    func loadCleanupLog() throws -> [ArchiveLogEntry] {
+        guard fileManager.fileExists(atPath: cleanupLogFileURL.path) else {
+            return []
+        }
+        let data = try Data(contentsOf: cleanupLogFileURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode([ArchiveLogEntry].self, from: data)
+    }
+
+    /// Moves the specified memories and their unreferenced attachments under `.knot/archive/`,
+    /// preserving vault-relative layout so `../assets/...` links stay valid, rebuilds the index once,
+    /// and appends the run to `.knot/cleanup-log.json` (keeping the most recent 50 runs).
+    func archiveMemoriesAndRebuildIndex(
+        relativePaths: [String],
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        now runDate: Date? = nil,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> ArchiveRunResult {
+        let timestamp = runDate ?? self.now()
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+
+        return try lock.withLock {
+            var seenPaths: Set<String> = []
+            var archivedItems: [ArchivedMemoryItem] = []
+            var archivedAttachments: [ArchivedAttachmentMove] = []
+            var failures: [ArchiveFailureItem] = []
+            var candidateAttachmentPaths: [String] = []
+            var seenAttachmentPaths: Set<String> = []
+
+            for rawPath in relativePaths {
+                let normalizedRel = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard seenPaths.insert(normalizedRel).inserted else {
+                    continue
+                }
+
+                do {
+                    let noteURL = try validatedMemoryURL(relativePath: normalizedRel)
+                    guard fileManager.fileExists(atPath: noteURL.path) else {
+                        failures.append(ArchiveFailureItem(
+                            originalPath: normalizedRel,
+                            reason: MemoryTrashError.notFound(normalizedRel).localizedDescription
+                        ))
+                        continue
+                    }
+
+                    let noteContent = (try? String(contentsOf: noteURL, encoding: .utf8)) ?? ""
+                    let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                        ?? Date(timeIntervalSince1970: 0)
+                    let decodedNote = FrontMatterCodec.decode(noteContent, fallbackDate: fallbackDate)
+                    let trimmedTitle = decodedNote.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = trimmedTitle.isEmpty
+                        ? noteURL.deletingPathExtension().lastPathComponent
+                        : trimmedTitle
+
+                    let parts = normalizedRel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                    let categoryFolder = parts[0]
+                    let fileName = parts[1]
+
+                    let destDir = archiveDirectoryURL.appendingPathComponent(categoryFolder, isDirectory: true)
+                    try fileManager.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+                    let primaryDest = destDir.appendingPathComponent(fileName, isDirectory: false)
+                    let destURL = resolveArchiveCollisionFreeURL(for: primaryDest)
+                    try fileManager.moveItem(at: noteURL, to: destURL)
+
+                    let archivedRelPath = "\(Self.archiveRelativeRoot)/\(categoryFolder)/\(destURL.lastPathComponent)"
+                    archivedItems.append(ArchivedMemoryItem(
+                        originalPath: normalizedRel,
+                        archivedPath: archivedRelPath,
+                        title: title
+                    ))
+
+                    for attPath in Self.referencedAttachmentPaths(in: noteContent) {
+                        if seenAttachmentPaths.insert(attPath).inserted {
+                            candidateAttachmentPaths.append(attPath)
+                        }
+                    }
+                } catch {
+                    failures.append(ArchiveFailureItem(
+                        originalPath: normalizedRel,
+                        reason: error.localizedDescription
+                    ))
+                }
+            }
+
+            if !candidateAttachmentPaths.isEmpty {
+                let remainingContents = try loadAllRawMarkdownContents()
+                let canonicalRoot = rootDirectory.standardizedFileURL.path
+
+                for attPath in candidateAttachmentPaths {
+                    guard attPath.hasPrefix("assets/"),
+                          !attPath.contains(".."),
+                          !attPath.hasPrefix("/") else {
+                        continue
+                    }
+                    let encoded = attPath.replacingOccurrences(of: " ", with: "%20")
+                    let stillUsed = remainingContents.contains { $0.contains(attPath) || $0.contains(encoded) }
+                    guard !stillUsed else { continue }
+
+                    let sourceURL = rootDirectory.appendingPathComponent(attPath, isDirectory: false).standardizedFileURL
+                    guard sourceURL.path.hasPrefix(canonicalRoot + "/assets/"),
+                          fileManager.fileExists(atPath: sourceURL.path) else {
+                        continue
+                    }
+
+                    do {
+                        let primaryDest = archiveDirectoryURL.appendingPathComponent(attPath, isDirectory: false)
+                        let destDir = primaryDest.deletingLastPathComponent()
+                        try fileManager.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+                        let destURL = resolveArchiveCollisionFreeURL(for: primaryDest)
+                        try fileManager.moveItem(at: sourceURL, to: destURL)
+
+                        let parentRel = (attPath as NSString).deletingLastPathComponent
+                        let archivedAttRelPath = parentRel.isEmpty
+                            ? "\(Self.archiveRelativeRoot)/\(destURL.lastPathComponent)"
+                            : "\(Self.archiveRelativeRoot)/\(parentRel)/\(destURL.lastPathComponent)"
+                        archivedAttachments.append(ArchivedAttachmentMove(
+                            from: attPath,
+                            to: archivedAttRelPath
+                        ))
+                    } catch {
+                        failures.append(ArchiveFailureItem(
+                            originalPath: attPath,
+                            reason: error.localizedDescription
+                        ))
+                    }
+                }
+            }
+
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            } catch {
+                capturedIndexError = error
+            }
+
+            let result = ArchiveRunResult(
+                timestamp: timestamp,
+                items: archivedItems,
+                attachments: archivedAttachments,
+                failures: failures,
+                indexError: capturedIndexError
+            )
+            try appendCleanupLogEntry(result.logEntry)
+            return result
+        }
+    }
+
+    /// Restores memories and attachments archived in `run` back to their original vault locations,
+    /// resets restored memories to `.normal` (removing `expires` and updating `updated`), and rebuilds the index once.
+    func restoreArchivedRun(
+        _ run: ArchiveRunResult,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> RestoreResult {
+        try restoreArchivedRun(
+            run.logEntry,
+            taxonomy: taxonomy,
+            language: language,
+            retentionDays: retentionDays,
+            indexBuilder: indexBuilder
+        )
+    }
+
+    /// Restores memories and attachments recorded in `entry` back to their original vault locations,
+    /// resets restored memories to `.normal` (removing `expires` and updating `updated`), and rebuilds the index once.
+    func restoreArchivedRun(
+        _ entry: ArchiveLogEntry,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> RestoreResult {
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+
+        return try lock.withLock {
+            let timestamp = self.now()
+            let canonicalRoot = rootDirectory.standardizedFileURL.path
+            let canonicalArchiveRoot = archiveDirectoryURL.standardizedFileURL.path
+
+            var restoredItems: [RestoredMemoryItem] = []
+            var restoredAttachments: [ArchivedAttachmentMove] = []
+            var failures: [RestoreFailureItem] = []
+
+            for item in entry.items {
+                do {
+                    let sourceURL = try validatedArchivedURL(
+                        archivedPath: item.archivedPath,
+                        canonicalArchiveRoot: canonicalArchiveRoot
+                    )
+                    guard fileManager.fileExists(atPath: sourceURL.path) else {
+                        failures.append(RestoreFailureItem(
+                            path: item.archivedPath,
+                            reason: MemoryTrashError.notFound(item.archivedPath).localizedDescription
+                        ))
+                        continue
+                    }
+
+                    let primaryTarget = try validatedMemoryURL(relativePath: item.originalPath)
+                    let targetDir = primaryTarget.deletingLastPathComponent()
+                    try fileManager.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+                    let targetURL = resolveArchiveCollisionFreeURL(for: primaryTarget)
+                    try fileManager.moveItem(at: sourceURL, to: targetURL)
+
+                    let content = try String(contentsOf: targetURL, encoding: .utf8)
+                    let fallbackDate = (try? targetURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                        ?? Date(timeIntervalSince1970: 0)
+                    var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+                    note = MemoryImportancePolicy.applying(
+                        .normal,
+                        to: note,
+                        now: timestamp,
+                        retentionDays: retentionDays,
+                        timeZone: timeZone
+                    )
+                    note.updated = timestamp
+
+                    var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
+                    if !markdown.hasSuffix("\n") {
+                        markdown += "\n"
+                    }
+                    try markdown.write(to: targetURL, atomically: true, encoding: .utf8)
+
+                    let categoryFolder = targetDir.lastPathComponent
+                    let restoredRelPath = "\(categoryFolder)/\(targetURL.lastPathComponent)"
+                    let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    restoredItems.append(RestoredMemoryItem(
+                        archivedPath: item.archivedPath,
+                        restoredPath: restoredRelPath,
+                        title: title.isEmpty ? item.title : title
+                    ))
+                } catch {
+                    failures.append(RestoreFailureItem(
+                        path: item.archivedPath,
+                        reason: error.localizedDescription
+                    ))
+                }
+            }
+
+            for att in entry.attachments {
+                do {
+                    let sourceURL = try validatedArchivedURL(
+                        archivedPath: att.to,
+                        canonicalArchiveRoot: canonicalArchiveRoot
+                    )
+                    guard fileManager.fileExists(atPath: sourceURL.path) else {
+                        failures.append(RestoreFailureItem(
+                            path: att.to,
+                            reason: MemoryTrashError.notFound(att.to).localizedDescription
+                        ))
+                        continue
+                    }
+
+                    let origRel = att.from.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard origRel.hasPrefix("assets/"),
+                          !origRel.contains(".."),
+                          !origRel.hasPrefix("/") else {
+                        throw MemoryTrashError.invalidPath(att.from)
+                    }
+                    let primaryTarget = URL(fileURLWithPath: canonicalRoot, isDirectory: true)
+                        .appendingPathComponent(origRel, isDirectory: false).standardizedFileURL // see validatedMemoryURL: avoid "/private" mismatch for not-yet-existing targets
+                    guard primaryTarget.path.hasPrefix(canonicalRoot + "/assets/") else {
+                        throw MemoryTrashError.invalidPath(att.from)
+                    }
+
+                    let targetDir = primaryTarget.deletingLastPathComponent()
+                    try fileManager.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+                    let targetURL = resolveArchiveCollisionFreeURL(for: primaryTarget)
+                    try fileManager.moveItem(at: sourceURL, to: targetURL)
+
+                    let parentRel = (origRel as NSString).deletingLastPathComponent
+                    let restoredRelPath = parentRel.isEmpty
+                        ? targetURL.lastPathComponent
+                        : "\(parentRel)/\(targetURL.lastPathComponent)"
+                    restoredAttachments.append(ArchivedAttachmentMove(
+                        from: att.to,
+                        to: restoredRelPath
+                    ))
+                } catch {
+                    failures.append(RestoreFailureItem(
+                        path: att.to,
+                        reason: error.localizedDescription
+                    ))
+                }
+            }
+
+            let builder = indexBuilder ?? IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            var capturedIndexError: Error?
+            do {
+                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            } catch {
+                capturedIndexError = error
+            }
+
+            return RestoreResult(
+                items: restoredItems,
+                attachments: restoredAttachments,
+                failures: failures,
+                indexError: capturedIndexError
+            )
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func validatedArchivedURL(archivedPath: String, canonicalArchiveRoot: String) throws -> URL {
+        let rel = archivedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rel.hasPrefix("\(Self.archiveRelativeRoot)/"),
+              !rel.hasPrefix("/"),
+              !rel.split(separator: "/").contains("..") else {
+            throw MemoryTrashError.invalidPath(archivedPath)
+        }
+        let url = rootDirectory.appendingPathComponent(rel, isDirectory: false).standardizedFileURL
+        guard url.path.hasPrefix(canonicalArchiveRoot + "/") else {
+            throw MemoryTrashError.invalidPath(archivedPath)
+        }
+        return url
+    }
+
+    private func resolveArchiveCollisionFreeURL(for targetURL: URL) -> URL {
+        if !fileManager.fileExists(atPath: targetURL.path) {
+            return targetURL
+        }
+        let dir = targetURL.deletingLastPathComponent()
+        let ext = targetURL.pathExtension
+        let stem = ext.isEmpty
+            ? targetURL.lastPathComponent
+            : targetURL.deletingPathExtension().lastPathComponent
+
+        var counter = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+            let candidate = dir.appendingPathComponent(candidateName, isDirectory: false)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            counter += 1
+        }
+    }
+
+    private func appendCleanupLogEntry(_ entry: ArchiveLogEntry) throws {
+        let metaDir = cleanupLogFileURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: metaDir, withIntermediateDirectories: true)
+
+        var existing: [ArchiveLogEntry] = (try? loadCleanupLog()) ?? []
+        existing.append(entry)
+        if existing.count > Self.maxCleanupLogEntries {
+            existing = Array(existing.suffix(Self.maxCleanupLogEntries))
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(existing)
+        try data.write(to: cleanupLogFileURL, options: .atomic)
+    }
+}

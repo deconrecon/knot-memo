@@ -7,6 +7,7 @@ public struct DraftPayload: Equatable, Sendable {
     public let tags: [String]
     public let summary: String
     public let body: String
+    public let importance: MemoryImportance
 
     public init(
         title: String,
@@ -14,7 +15,8 @@ public struct DraftPayload: Equatable, Sendable {
         suggestedNewCategory: String? = nil,
         tags: [String] = [],
         summary: String = "",
-        body: String = ""
+        body: String = "",
+        importance: MemoryImportance = .normal
     ) {
         self.title = title
         self.category = category
@@ -22,6 +24,7 @@ public struct DraftPayload: Equatable, Sendable {
         self.tags = tags
         self.summary = summary
         self.body = body
+        self.importance = importance
     }
 }
 
@@ -448,6 +451,7 @@ public enum ResponseParser {
         let tags = extractTags(from: dict["tags"])
         let summary = stringValue(dict["summary"])
         let body = stringValue(dict["body"])
+        let importance = MemoryImportance(frontMatterValue: dict["importance"] as? String)
 
         return DraftPayload(
             title: title,
@@ -455,7 +459,8 @@ public enum ResponseParser {
             suggestedNewCategory: suggestedNewCategory,
             tags: tags,
             summary: summary,
-            body: body
+            body: body,
+            importance: importance
         )
     }
 

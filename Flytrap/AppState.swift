@@ -20,10 +20,11 @@ final class AppState: ObservableObject {
     /// If the user submits while dictation is still finalizing, defer until final transcript arrives.
     private var pendingSubmitAfterDictation: CaptureMode?
     private var pendingDictationFlushTimer: Timer?
-    // KNOT-HOOK: Knot flow controller, find controller, pin state, and deferred secondary-submit flag
+    // KNOT-HOOK: Knot flow controller, find controller, cleanup controller, pin state, and deferred secondary-submit flag
     static let panelPinnedDefaultsKey = "KnotPanelPinned"
     let knotController = KnotFlowController(settingsStore: .shared)
-    let knotFindController = KnotFindController(settingsStore: .shared)
+    let knotFindController: KnotFindController
+    let knotCleanupController: KnotCleanupController
     @Published var isPanelPinned: Bool {
         didSet {
             if oldValue != isPanelPinned {
@@ -67,6 +68,12 @@ final class AppState: ObservableObject {
     private var inflightRunsPath: String { appSupportDir + "/inflight-agent-runs.json" }
 
     init() {
+        let findController = KnotFindController(settingsStore: .shared)
+        self.knotFindController = findController
+        self.knotCleanupController = KnotCleanupController(
+            settingsStore: .shared,
+            findController: findController
+        )
         self.isPanelPinned = UserDefaults.standard.bool(forKey: Self.panelPinnedDefaultsKey) // KNOT-HOOK
         loadPersistedSession()
         recoverInterruptedAgentRuns()
@@ -80,6 +87,14 @@ final class AppState: ObservableObject {
         }
         knotFindController.onCreateNoteFromQuery = { [weak self] query in
             self?.appendFindQueryToDraft(query)
+        }
+        knotCleanupController.onShowToast = { [weak self] message, isError in
+            guard let self else { return }
+            if self.knotFindController.isActive {
+                self.knotFindController.showToast(message, isError: isError)
+            } else {
+                self.knotController.showToast(message, isError: isError)
+            }
         }
     }
 

@@ -52,6 +52,7 @@ struct KnotPanelView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var findController: KnotFindController
+    @ObservedObject var cleanupController: KnotCleanupController
     @ObservedObject var settings: KnotSettingsStore
 
     var onToggleDictation: (() -> Void)?
@@ -69,6 +70,7 @@ struct KnotPanelView: View {
         KnotPanelShellView(
             controller: controller,
             findController: findController,
+            cleanupController: cleanupController,
             settings: settings,
             textInput: $textInput,
             isLegacyAgentActive: isLegacyAgentActive,
@@ -203,6 +205,7 @@ struct KnotPanelShellView: View {
 
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var findController: KnotFindController
+    @ObservedObject var cleanupController: KnotCleanupController
     @ObservedObject var settings: KnotSettingsStore
     @Binding var textInput: String
 
@@ -265,6 +268,7 @@ struct KnotPanelShellView: View {
     var body: some View {
         let showDragHighlight = isDragOver && !isFindActive
         VStack(spacing: 0) {
+            cleanupBanner
             toastBanner
 
             if isLegacyAgentActive {
@@ -544,6 +548,110 @@ struct KnotPanelShellView: View {
     }
 
     // MARK: - Top Banners
+
+    @ViewBuilder
+    private var cleanupBanner: some View {
+        if !isLegacyAgentActive {
+            if !cleanupController.pendingConfirmation.isEmpty {
+                let entries = cleanupController.pendingConfirmation
+                let previewEntries = Array(entries.prefix(5))
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(settings.tf(.cleanupConfirmPrompt, entries.count))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(theme.text)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 6)
+
+                            Button(action: { cleanupController.confirmPendingArchive() }) {
+                                Text(settings.t(.cleanupActionArchiveAll))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+
+                            Button(action: { cleanupController.postponePendingArchive() }) {
+                                Text(settings.t(.cleanupActionLater))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(theme.text2)
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(previewEntries, id: \.relativePath) { entry in
+                                let trimmedTitle = entry.note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let title = trimmedTitle.isEmpty ? settings.t(.untitledNote) : trimmedTitle
+                                Text(verbatim: "• \(title)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.text2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            if entries.count > 5 {
+                                Text(settings.tf(.cleanupMoreItems, entries.count))
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.text2)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(theme.chipBg)
+
+                    Rectangle()
+                        .fill(theme.line)
+                        .frame(height: 1)
+                }
+            } else if cleanupController.showUndoNotice,
+                      let run = cleanupController.lastRun,
+                      !run.items.isEmpty {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text(settings.tf(.cleanupArchivedNotice, run.items.count))
+                            .font(.system(size: 12.5))
+                            .foregroundColor(theme.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 6)
+
+                        Button(action: { cleanupController.undoLastRun() }) {
+                            Text(settings.t(.menuUndo))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+
+                        Button(action: { cleanupController.dismissUndoNotice() }) {
+                            Text(verbatim: "×")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(theme.text2)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(settings.t(.cleanupDismissHelp))
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(theme.chipBg)
+
+                    Rectangle()
+                        .fill(theme.line)
+                        .frame(height: 1)
+                }
+            }
+        }
+    }
 
     @ViewBuilder
     private var toastBanner: some View {

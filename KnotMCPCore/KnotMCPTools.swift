@@ -94,6 +94,11 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                             "type": .string("string"),
                             "description": .string("Optional one-line summary for INDEX.md."),
                         ]),
+                        "importance": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("high"), .string("normal"), .string("low")]),
+                            "description": .string("Optional importance level: 'high', 'normal' (default), or 'low' (temporary; will be archived after expiration)."),
+                        ]),
                         "source": .object([
                             "type": .string("string"),
                             "description": .string("Caller identifier (e.g. 'claude-code'). Defaults to 'agent'."),
@@ -137,6 +142,11 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                         "category": .object([
                             "type": .string("string"),
                             "description": .string("Optional category name to restrict search results."),
+                        ]),
+                        "importance": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("high"), .string("normal"), .string("low")]),
+                            "description": .string("Optional importance filter: 'high', 'normal', or 'low'."),
                         ]),
                     ]),
                     "required": .array([.string("query")]),
@@ -287,6 +297,15 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             forceDraft = false
         }
 
+        let requestedImportance: MemoryImportance?
+        switch parseImportanceParameter(arguments["importance"]) {
+        case .success(let parsed):
+            requestedImportance = parsed
+        case .failure(let errorResult):
+            return errorResult
+        }
+        let effectiveImportance = requestedImportance ?? .normal
+
         let qaTurns: [QATurn]
         if let rawQA = arguments["qa"], !rawQA.isNull {
             guard let items = rawQA.arrayValue else {
@@ -327,6 +346,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         }
 
         let store = makeMemoryStore(rootURL: rootURL)
+        let appConfig = environment.loadAppConfig()
+        let retentionDays = appConfig?.clampedTemporaryRetentionDays ?? MemoryImportancePolicy.defaultRetentionDays
 
         // Branch A: Caller provided a title -> treat as already organized by the calling agent.
         if let providedTitle = title {
@@ -345,7 +366,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 qaHistory: [],
                 status: .organized,
                 model: callerSource,
-                attachments: []
+                attachments: [],
+                importance: effectiveImportance
             )
 
             do {
@@ -354,7 +376,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                     taxonomy: taxonomy,
                     language: language,
                     source: callerSource,
-                    includeRawRecord: false
+                    includeRawRecord: false,
+                    retentionDays: retentionDays
                 )
                 var lines: [String] = [
                     "Saved memory.",
@@ -377,7 +400,6 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         }
 
         // Branch B: Only content provided -> use Knot's configured LLM (never reading Keychain).
-        let appConfig = environment.loadAppConfig()
         guard let config = appConfig, config.isConfiguredForLLM else {
             return saveRawFallback(
                 store: store,
@@ -386,6 +408,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
+                importance: effectiveImportance,
+                retentionDays: retentionDays,
                 reason: "Knot model endpoint or model name is not configured in Knot Settings."
             )
         }
@@ -399,7 +423,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             currentDate: now(),
             timeZone: timeZone,
             forceDraft: forceDraft,
-            maxQuestions: 3
+            maxQuestions: 3,
+            allowTemporary: config.allowAITemporary
         )
 
         do {
@@ -427,26 +452,32 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                     taxonomy: taxonomy,
                     language: language,
                     callerSource: callerSource,
+                    importance: effectiveImportance,
+                    retentionDays: retentionDays,
                     reason: "Model returned follow-up questions despite force_draft=true."
                 )
 
             case .draft(let payload):
                 let modelName = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let draft = FallbackDraftBuilder.buildOrganizedDraft(
+                var draft = FallbackDraftBuilder.buildOrganizedDraft(
                     payload: payload,
                     rawInput: content,
                     qaHistory: qaTurns,
                     attachments: [],
                     taxonomy: taxonomy,
                     modelName: modelName,
-                    language: language
+                    language: language,
+                    allowTemporary: config.allowAITemporary
                 )
+                // MCP callers control importance explicitly; omitting it always defaults to .normal.
+                draft.importance = effectiveImportance
                 let outcome = try store.saveAndRebuildIndex(
                     draft: draft,
                     taxonomy: taxonomy,
                     language: language,
                     source: callerSource,
-                    includeRawRecord: true
+                    includeRawRecord: true,
+                    retentionDays: retentionDays
                 )
                 var lines: [String] = [
                     "Saved organized memory.",
@@ -469,6 +500,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
+                importance: effectiveImportance,
+                retentionDays: retentionDays,
                 reason: describeLLMError(llmError)
             )
         } catch {
@@ -479,6 +512,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
+                importance: effectiveImportance,
+                retentionDays: retentionDays,
                 reason: error.localizedDescription
             )
         }
@@ -491,22 +526,26 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         taxonomy: Taxonomy,
         language: ResolvedLanguage,
         callerSource: String,
+        importance: MemoryImportance,
+        retentionDays: Int,
         reason: String
     ) -> MCPToolResult {
-        let rawDraft = FallbackDraftBuilder.buildRawDraft(
+        var rawDraft = FallbackDraftBuilder.buildRawDraft(
             rawInput: content,
             qaHistory: qaTurns,
             attachments: [],
             inboxCategory: taxonomy.inboxName,
             language: language
         )
+        rawDraft.importance = importance
         do {
             let outcome = try store.saveAndRebuildIndex(
                 draft: rawDraft,
                 taxonomy: taxonomy,
                 language: language,
                 source: callerSource,
-                includeRawRecord: false
+                includeRawRecord: false,
+                retentionDays: retentionDays
             )
             var lines: [String] = [
                 "Saved raw memory to Inbox (status: raw).",
@@ -567,12 +606,32 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             category = nil
         }
 
+        let importanceFilter: MemoryImportance?
+        switch parseImportanceParameter(arguments["importance"]) {
+        case .success(let parsed):
+            importanceFilter = parsed
+        case .failure(let errorResult):
+            return errorResult
+        }
+
         let store = makeMemoryStore(rootURL: rootURL)
         let searcher = MemorySearch(store: store)
         do {
-            let results = try searcher.search(query: query, limit: limit, category: category)
+            let results = try searcher.search(
+                query: query,
+                limit: limit,
+                category: category,
+                importance: importanceFilter
+            )
             if results.isEmpty {
-                let scope = category.map { " in category '\($0)'" } ?? ""
+                var scopeParts: [String] = []
+                if let category {
+                    scopeParts.append("in category '\(category)'")
+                }
+                if let importanceFilter {
+                    scopeParts.append("with importance '\(importanceFilter.rawValue)'")
+                }
+                let scope = scopeParts.isEmpty ? "" : " " + scopeParts.joined(separator: " ")
                 return MCPToolResult(text: "No memories matched '\(query)'\(scope).", isError: false)
             }
 
@@ -585,9 +644,20 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             for (idx, item) in results.enumerated() {
                 let dateText = dateFormatter.string(from: item.created)
                 let tagsText = item.tags.isEmpty ? "(none)" : item.tags.map { "#\($0)" }.joined(separator: " ")
+                var metaParts: [String] = [
+                    "Category: \(item.category)",
+                    "Importance: \(item.importance.rawValue)",
+                ]
+                if item.importance == .low,
+                   let expires = item.expires?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !expires.isEmpty {
+                    metaParts.append("Expires: \(expires)")
+                }
+                metaParts.append("Date: \(dateText)")
+                metaParts.append("Tags: \(tagsText)")
                 var entryLines: [String] = [
                     "\(idx + 1). [\(item.title)](\(item.relativePath))",
-                    "   Category: \(item.category) | Date: \(dateText) | Tags: \(tagsText)",
+                    "   \(metaParts.joined(separator: " | "))",
                 ]
                 if !item.snippet.isEmpty {
                     entryLines.append("   Snippet: \(item.snippet)")
@@ -734,6 +804,30 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    // Returns a tool-level error result (not thrown) when the parameter is invalid.
+    private func parseImportanceParameter(_ raw: JSONValue?) -> Result<MemoryImportance?, MCPToolResult> {
+        guard let raw, !raw.isNull else {
+            return .success(nil)
+        }
+        guard let impStr = raw.stringValue else {
+            return .failure(MCPToolResult(
+                text: "Parameter 'importance' must be a string ('high', 'normal', or 'low').",
+                isError: true
+            ))
+        }
+        let trimmed = impStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty {
+            return .success(nil)
+        }
+        guard let parsed = MemoryImportance(rawValue: trimmed) else {
+            return .failure(MCPToolResult(
+                text: "Invalid parameter 'importance' ('\(impStr)'). Allowed values are 'high', 'normal', or 'low'.",
+                isError: true
+            ))
+        }
+        return .success(parsed)
+    }
+
     private func makeMemoryStore(rootURL: URL) -> MemoryStore {
         MemoryStore(
             rootDirectory: rootURL,
@@ -777,3 +871,6 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         }
     }
 }
+
+// Lets parameter parsers carry a ready-to-return tool error through `Result`.
+extension MCPToolResult: Error {}

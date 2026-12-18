@@ -21,6 +21,7 @@ struct LiveFlowAcceptanceTests {
         Script(input: "周三 牙医", roundAnswers: ["下周三下午三点洗牙，在小区门口那家诊所"]),
         Script(input: "备用钥匙放在门口第二个花盆底下", roundAnswers: []),
         Script(input: "那个参数调小就收敛了", roundAnswers: ["训练脚本里的学习率，从 1e-3 调到 3e-4 后损失不再震荡"]),
+        Script(input: "快递到了，驿站取件码 38-2-104", roundAnswers: []),
     ]
 
     @Test(

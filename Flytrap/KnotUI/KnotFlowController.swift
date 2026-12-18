@@ -335,7 +335,7 @@ final class KnotFlowController: ObservableObject {
         showOpenSettingsHint = false
     }
 
-    private func showToast(
+    func showToast(
         _ message: String,
         isError: Bool,
         savedRelativePath: String? = nil,
@@ -431,7 +431,8 @@ final class KnotFlowController: ObservableObject {
             taxonomy: settingsStore.taxonomy,
             modelName: settingsStore.config.modelName.trimmingCharacters(in: .whitespacesAndNewlines),
             defaultUntitledTitle: settingsStore.t(.untitledNote),
-            language: settingsStore.resolvedLanguage
+            language: settingsStore.resolvedLanguage,
+            allowTemporary: settingsStore.config.allowAITemporary
         )
     }
 
@@ -492,14 +493,11 @@ final class KnotFlowController: ObservableObject {
                 frequentTags = []
             }
 
-            let context = PromptContext(
-                rawInput: request.rawInput,
-                qaHistory: request.qaHistory,
+            let context = request.makePromptContext(
                 taxonomy: taxonomySnapshot,
                 frequentTags: frequentTags,
                 currentDate: Date(),
                 timeZone: .current,
-                forceDraft: request.forceDraft,
                 maxQuestions: 3
             )
 
@@ -555,6 +553,7 @@ final class KnotFlowController: ObservableObject {
 
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
+        let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
 
         Task { [weak self] in
             do {
@@ -562,7 +561,8 @@ final class KnotFlowController: ObservableObject {
                 let outcome = try store.saveAndRebuildIndex(
                     draft: draft,
                     taxonomy: taxonomySnapshot,
-                    language: languageSnapshot
+                    language: languageSnapshot,
+                    retentionDays: retentionDays
                 )
                 await MainActor.run {
                     guard let self else { return }

@@ -23,6 +23,7 @@ struct KnotPreviewView: View {
     @State private var isAddingTag: Bool = false
     @State private var newTagText: String = ""
     @State private var categoryMenuTriggerCount: Int = 0
+    @State private var importanceMenuTriggerCount: Int = 0
 
     var body: some View {
         Group {
@@ -187,6 +188,8 @@ struct KnotPreviewView: View {
             KnotFlowChipsLayout(spacing: 6, lineSpacing: 6) {
                 categoryChip
 
+                importanceChip
+
                 ForEach(context.draft.tags, id: \.self) { tag in
                     tagChip(tag)
                 }
@@ -250,6 +253,55 @@ struct KnotPreviewView: View {
                 }
             )
         )
+    }
+
+    private var importanceChip: some View {
+        let options: [(MemoryImportance, String)] = [
+            (.high, settings.t(.importanceHigh)),
+            (.normal, settings.t(.importanceNormal)),
+            (.low, settings.t(.importanceLow)),
+        ]
+        let selectedTitle = options.first(where: { $0.0 == context.draft.importance })?.1
+            ?? settings.t(.importanceNormal)
+
+        return Button(action: { importanceMenuTriggerCount &+= 1 }) {
+            HStack(spacing: 4) {
+                Text(importanceChipLabel(for: context.draft.importance))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(context.draft.importance == .high ? theme.accent : theme.text)
+                Text(verbatim: "▾")
+                    .font(.system(size: 10))
+                    .foregroundColor(theme.text2)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .knotChipStyle(useSystemPopUpStyle: theme.usesCardShell)
+        }
+        .buttonStyle(.plain)
+        .background(
+            KnotCategoryMenuAnchor(
+                categories: options.map(\.1),
+                selected: selectedTitle,
+                triggerCount: importanceMenuTriggerCount,
+                onSelect: { picked in
+                    guard let chosen = options.first(where: { $0.1 == picked })?.0 else { return }
+                    var updated = context.draft
+                    updated.importance = chosen
+                    controller.send(.updateDraft(updated))
+                }
+            )
+        )
+    }
+
+    private func importanceChipLabel(for importance: MemoryImportance) -> String {
+        switch importance {
+        case .high:
+            return settings.t(.importanceHighChip)
+        case .normal:
+            return settings.t(.importanceNormal)
+        case .low:
+            return settings.tf(.importanceLowArchiveChip, settings.config.clampedTemporaryRetentionDays)
+        }
     }
 
     private func tagChip(_ tag: String) -> some View {

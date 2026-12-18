@@ -31,6 +31,9 @@ enum KnotDebugGallery {
         let toastMessage: String?
         let toastIsError: Bool
         let showOpenSettingsHint: Bool
+        var cleanupPendingConfirmation: [StoredMemoryEntry] = []
+        var cleanupLastRun: ArchiveRunResult? = nil
+        var cleanupShowUndoNotice: Bool = false
     }
 
     private struct FindSampleCase {
@@ -90,6 +93,10 @@ enum KnotDebugGallery {
             settingsStore: settings,
             observeSettings: false
         )
+        let cleanupController = KnotCleanupController(
+            settingsStore: settings,
+            findController: findController
+        )
 
         let findTempRoot = tempRoot.appendingPathComponent("find-vault", isDirectory: true)
         try? FileManager.default.createDirectory(at: findTempRoot, withIntermediateDirectories: true)
@@ -127,10 +134,16 @@ enum KnotDebugGallery {
                         showOpenSettingsHint: sample.showOpenSettingsHint,
                         grillingFocusedIndex: sample.forcedGrillingFocusIndex ?? 0
                     )
+                    cleanupController.applyDebugGalleryState(
+                        pendingConfirmation: sample.cleanupPendingConfirmation,
+                        lastRun: sample.cleanupLastRun,
+                        showUndoNotice: sample.cleanupShowUndoNotice
+                    )
 
                     let rootView = KnotPanelShellView(
                         controller: controller,
                         findController: findController,
+                        cleanupController: cleanupController,
                         settings: settings,
                         textInput: .constant(sample.textInput),
                         isPanelPinned: sample.isPanelPinned,
@@ -155,6 +168,7 @@ enum KnotDebugGallery {
                 baseConfig.rootDirectoryPath = findTempRoot.path
                 settings.config = baseConfig
                 controller.applyDebugGalleryState(.composing(ComposingContext(rawInput: "")))
+                cleanupController.applyDebugGalleryState()
 
                 for findSample in findSamples {
                     findController.applyDebugGalleryState(
@@ -174,6 +188,7 @@ enum KnotDebugGallery {
                     let rootView = KnotPanelShellView(
                         controller: controller,
                         findController: findController,
+                        cleanupController: cleanupController,
                         settings: settings,
                         textInput: .constant("")
                     )
@@ -445,6 +460,80 @@ enum KnotDebugGallery {
             showOpenSettingsHint: false
         )
 
+        // KNOT-HOOK: Temporary cleanup confirmation banner (6 expired items -> 5 listed + overflow line)
+        let inboxName = L10n.categoryInbox.text(.zhHans)
+        let cleanupSampleDate = makeGalleryDate(day: 1, hour: 10, minute: 0)
+        let cleanupTitles = [
+            "驿站取件码 38-2-104",
+            "临时会议室 Wi-Fi 密码",
+            "下午外卖满减链接",
+            "快递柜开柜码 7492",
+            "一次性测试账号说明",
+            "周五拼车群临时通知",
+        ]
+        let cleanupEntries: [StoredMemoryEntry] = cleanupTitles.enumerated().map { idx, title in
+            var note = MemoryNote(
+                id: "knot-20261201-10000\(idx)-c12\(idx)",
+                title: title,
+                category: inboxName,
+                created: cleanupSampleDate,
+                body: title
+            )
+            note.importance = .low
+            note.expires = "2026-12-15"
+            return StoredMemoryEntry(
+                relativePath: "\(inboxName)/2026-12-01-\(idx + 1).md",
+                categoryFolder: inboxName,
+                note: note
+            )
+        }
+        let cleanupConfirm = SampleCase(
+            index: 19,
+            slug: "cleanup-confirm",
+            state: .composing(ComposingContext(rawInput: "")),
+            textInput: "",
+            fixedThinkingElapsed: nil,
+            forcedGrillingFocusIndex: nil,
+            forceShowModelTooltip: false,
+            isPanelPinned: false,
+            toastMessage: nil,
+            toastIsError: false,
+            showOpenSettingsHint: false,
+            cleanupPendingConfirmation: cleanupEntries
+        )
+
+        // KNOT-HOOK: Temporary cleanup post-archive undo banner
+        let sampleArchiveRun = ArchiveRunResult(
+            timestamp: makeGalleryDate(day: 18, hour: 9, minute: 0),
+            items: [
+                ArchivedMemoryItem(
+                    originalPath: "\(inboxName)/2026-12-01-1.md",
+                    archivedPath: ".knot/archive/\(inboxName)/2026-12-01-1.md",
+                    title: cleanupTitles[0]
+                ),
+                ArchivedMemoryItem(
+                    originalPath: "\(inboxName)/2026-12-01-2.md",
+                    archivedPath: ".knot/archive/\(inboxName)/2026-12-01-2.md",
+                    title: cleanupTitles[1]
+                ),
+            ]
+        )
+        let cleanupUndo = SampleCase(
+            index: 20,
+            slug: "cleanup-undo",
+            state: .composing(ComposingContext(rawInput: "")),
+            textInput: "",
+            fixedThinkingElapsed: nil,
+            forcedGrillingFocusIndex: nil,
+            forceShowModelTooltip: false,
+            isPanelPinned: false,
+            toastMessage: nil,
+            toastIsError: false,
+            showOpenSettingsHint: false,
+            cleanupLastRun: sampleArchiveRun,
+            cleanupShowUndoNotice: true
+        )
+
         return [
             composingEmpty,
             composingText,
@@ -456,6 +545,8 @@ enum KnotDebugGallery {
             composingImage,
             modelHover,
             capturePinned,
+            cleanupConfirm,
+            cleanupUndo,
         ]
     }
 

@@ -44,7 +44,8 @@ public enum FallbackDraftBuilder {
             qaHistory: answeredTurns,
             status: .raw,
             model: nil,
-            attachments: attachments
+            attachments: attachments,
+            importance: .normal
         )
     }
 
@@ -57,7 +58,8 @@ public enum FallbackDraftBuilder {
         taxonomy: Taxonomy,
         modelName: String,
         defaultTitle: String? = nil,
-        language: ResolvedLanguage = .zhHans
+        language: ResolvedLanguage = .zhHans,
+        allowTemporary: Bool = true
     ) -> MemoryDraft {
         let fallbackTitle = defaultTitle ?? L10n.untitledNote.text(language)
         let trimmedInput = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -100,7 +102,8 @@ public enum FallbackDraftBuilder {
             qaHistory: answeredTurns,
             status: .organized,
             model: modelName.isEmpty ? nil : modelName,
-            attachments: attachments
+            attachments: attachments,
+            importance: payload.importance.clamped(allowTemporary: allowTemporary)
         )
     }
 

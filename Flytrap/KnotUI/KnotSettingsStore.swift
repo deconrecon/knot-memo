@@ -98,6 +98,10 @@ final class KnotSettingsStore: ObservableObject {
     // MARK: - Derived Configuration
 
     var rootDirectoryURL: URL? {
+        // KNOT-HOOK (debug): KNOT_DEBUG_ROOT points this process at another library without touching saved settings
+        if let debugRoot = ProcessInfo.processInfo.environment["KNOT_DEBUG_ROOT"], !debugRoot.isEmpty {
+            return URL(fileURLWithPath: (debugRoot as NSString).expandingTildeInPath, isDirectory: true)
+        }
         let trimmed = config.rootDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let expanded = (trimmed as NSString).expandingTildeInPath

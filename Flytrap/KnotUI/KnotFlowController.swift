@@ -149,7 +149,7 @@ final class KnotFlowController: ObservableObject {
         }
     }
 
-    /// Computes the relative path where `draft` would currently be saved (including `-2` suffixes).
+    /// Computes the relative path where `draft` would currently be saved (including ` (2)` suffixes).
     func plannedRelativePath(for draft: MemoryDraft) -> String {
         let rootURL = settingsStore.rootDirectoryURL
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("knot-unconfigured-preview", isDirectory: true)

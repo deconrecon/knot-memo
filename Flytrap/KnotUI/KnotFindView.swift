@@ -415,12 +415,17 @@ struct KnotFindView: View {
                 findController.openSelected()
             }
         }
-        // KNOT-HOOK: row context menu (Open, Edit, Copy body, Copy path, Move to Trash...)
+        // KNOT-HOOK: row context menu (Open, Reveal in Finder, Edit, Supplement, Importance, Copy body, Copy path, Archive, Move to Trash...)
         .contextMenu {
             Button(settings.t(.findActionOpen)) {
                 findController.select(index: index)
                 findController.openSelected()
             }
+            Button(settings.t(.actionRevealInFinder)) {
+                findController.select(index: index)
+                findController.revealInFinder(relativePath: result.relativePath)
+            }
+            .disabled(findController.isBusyWithNote)
             Button(settings.t(.findActionEdit)) {
                 findController.select(index: index)
                 findController.beginEditingSelected()
@@ -455,6 +460,11 @@ struct KnotFindView: View {
                 findController.copySelectedPath()
             }
             Divider()
+            Button(settings.t(.findActionArchive)) {
+                findController.select(index: index)
+                findController.archive(relativePath: result.relativePath)
+            }
+            .disabled(findController.isBusyWithNote)
             Button(role: .destructive) {
                 findController.select(index: index)
                 findController.beginDeleteConfirmation(for: result.relativePath)

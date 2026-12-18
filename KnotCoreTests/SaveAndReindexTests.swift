@@ -126,7 +126,7 @@ struct SaveAndReindexTests {
         )
 
         #expect(FileManager.default.fileExists(atPath: outcome.saved.fileURL.path))
-        #expect(outcome.saved.relativePath == "工作/2026-12-15-索引失败但保存成功.md")
+        #expect(outcome.saved.relativePath == "工作/索引失败但保存成功.md")
         #expect(!outcome.didRebuildIndex)
         #expect(outcome.indexError != nil)
     }

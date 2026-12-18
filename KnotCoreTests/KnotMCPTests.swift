@@ -278,10 +278,10 @@ struct KnotMCPTests {
 
         #expect(resp1["result"]?["isError"] == nil)
         let text1 = try #require(resp1["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
-        #expect(text1.contains("研发/2026-12-15-本地服务端口约定.md"))
+        #expect(text1.contains("研发/本地服务端口约定.md"))
         #expect(text1.contains("Category: 研发"))
 
-        let savedFile1 = root.appendingPathComponent("研发/2026-12-15-本地服务端口约定.md")
+        let savedFile1 = root.appendingPathComponent("研发/本地服务端口约定.md")
         let markdown1 = try String(contentsOf: savedFile1, encoding: .utf8)
         #expect(markdown1.contains("status: organized"))
         #expect(markdown1.contains("source: sample-code-agent"))
@@ -310,10 +310,10 @@ struct KnotMCPTests {
 
         #expect(resp2["result"]?["isError"] == nil)
         let text2 = try #require(resp2["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
-        #expect(text2.contains("收件箱/2026-12-15-未登记类目笔记.md"))
+        #expect(text2.contains("收件箱/未登记类目笔记.md"))
         #expect(text2.contains("Inbox") || text2.contains("收件箱"))
 
-        let savedFile2 = root.appendingPathComponent("收件箱/2026-12-15-未登记类目笔记.md")
+        let savedFile2 = root.appendingPathComponent("收件箱/未登记类目笔记.md")
         let markdown2 = try String(contentsOf: savedFile2, encoding: .utf8)
         #expect(markdown2.contains("source: agent"))
         #expect(markdown2.contains("model: agent"))
@@ -389,10 +389,10 @@ struct KnotMCPTests {
         ]))
         #expect(draftResp["result"]?["isError"] == nil)
         let draftText = try #require(draftResp["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
-        #expect(draftText.contains("生活/2026-12-15-下周三洗牙预约.md"))
+        #expect(draftText.contains("生活/下周三洗牙预约.md"))
 
         let organizedMarkdown = try String(
-            contentsOf: root.appendingPathComponent("生活/2026-12-15-下周三洗牙预约.md"),
+            contentsOf: root.appendingPathComponent("生活/下周三洗牙预约.md"),
             encoding: .utf8
         )
         #expect(organizedMarkdown.contains("status: organized"))
@@ -482,7 +482,7 @@ struct KnotMCPTests {
             ]),
         ]))
         let searchText = try #require(searchResp["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
-        #expect(searchText.contains("生活/2026-12-15-牙科复查记录.md"))
+        #expect(searchText.contains("生活/牙科复查记录.md"))
         #expect(searchText.contains("牙科复查记录"))
 
         // Valid read_memory
@@ -492,7 +492,7 @@ struct KnotMCPTests {
             "method": .string("tools/call"),
             "params": .object([
                 "name": .string("read_memory"),
-                "arguments": .object(["path": .string("生活/2026-12-15-牙科复查记录.md")]),
+                "arguments": .object(["path": .string("生活/牙科复查记录.md")]),
             ]),
         ]))
         #expect(validRead["result"]?["isError"] == nil)

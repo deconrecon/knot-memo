@@ -199,7 +199,7 @@ public final class IndexBuilder: @unchecked Sendable {
         - `INDEX.md`：全部记忆的总目录，按类目分组、按时间从新到旧排列。
         - `.knot/taxonomy.json`：类目表（名称与说明）。
         - `assets/YYYY-MM/`：记忆附带的图片或文件附件。
-        - `<类目>/YYYY-MM-DD-标题.md`：单条记忆文件。
+        - `<类目>/标题.md`：单条记忆文件。
 
         当前类目：
         \(categoryList)

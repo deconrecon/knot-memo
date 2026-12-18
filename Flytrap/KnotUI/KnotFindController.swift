@@ -140,6 +140,8 @@ final class KnotFindController: ObservableObject {
     var onDidEndEditing: (() -> Void)?
     /// Called when the user triggers "Save query as new memory" from an empty search result.
     var onCreateNoteFromQuery: ((String) -> Void)?
+    /// KNOT-HOOK: called after manually archiving a memory from Find so cleanup banner can offer Undo
+    var onDidArchive: ((ArchiveRunResult) -> Void)?
     /// KNOT-HOOK: optional debug hook invoked when an AI supplement request completes or fails
     var onDebugSupplementAIOutcome: ((SupplementDebugOutcome) -> Void)?
 
@@ -156,6 +158,7 @@ final class KnotFindController: ObservableObject {
     private var pendingDiscardSupplementConfirmation: Bool = false
     private var pendingDiscardSupplementTimer: Timer?
     private var isDeleting: Bool = false
+    private var isArchiving: Bool = false
     private var isSavingEdit: Bool = false
     private var isAppendingSupplement: Bool = false
     private var togglingPaths: Set<String> = []
@@ -358,6 +361,17 @@ final class KnotFindController: ObservableObject {
         }
     }
 
+    /// KNOT-HOOK: re-read the library when the panel comes back in Find mode, so memories written
+    /// meanwhile by other tools (knot-mcp, Obsidian) show up. Skipped while editing or supplementing;
+    /// the selection is kept by path.
+    func refreshSnapshotFromDisk() {
+        guard !isBusyWithNote else {
+            ensureSnapshotLoadedIfNeeded()
+            return
+        }
+        reloadSnapshot()
+    }
+
     // MARK: - Selection & Filtering
 
     func selectCategory(_ category: String?) {
@@ -419,6 +433,77 @@ final class KnotFindController: ObservableObject {
     func openSelected() {
         guard let url = selectedFileURL else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    func revealInFinder(relativePath: String) {
+        guard !isBusyWithNote else { return }
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+        let fileURL = rootURL.appendingPathComponent(relativePath, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            showToast(settingsStore.t(.findFileNotFound), isError: true)
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    }
+
+    func archive(relativePath: String) {
+        guard !isBusyWithNote, !isArchiving else { return }
+        guard let rootURL = settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+
+        let originalIndex = results.firstIndex(where: { $0.relativePath == relativePath }) ?? selectedIndex
+        let taxonomySnapshot = settingsStore.taxonomy
+        let languageSnapshot = settingsStore.resolvedLanguage
+        cancelPendingDelete()
+        isArchiving = true
+
+        Task { [weak self] in
+            let outcome: Result<ArchiveRunResult, Error> = await Task.detached(priority: .userInitiated) {
+                let store = MemoryStore(rootDirectory: rootURL)
+                return Result {
+                    try store.archiveMemoriesAndRebuildIndex(
+                        relativePaths: [relativePath],
+                        taxonomy: taxonomySnapshot,
+                        language: languageSnapshot,
+                        reason: .manual
+                    )
+                }
+            }.value
+
+            guard let self else { return }
+            self.isArchiving = false
+
+            switch outcome {
+            case .success(let run):
+                if !run.items.isEmpty {
+                    self.onDidArchive?(run)
+                    self.preferredIndexAfterReload = originalIndex
+                    self.reloadSnapshot()
+                }
+                if let indexError = run.indexError {
+                    self.showToast(
+                        self.settingsStore.tf(.settingsIndexRebuildFailed, indexError.localizedDescription),
+                        isError: true
+                    )
+                } else if let firstFailure = run.failures.first {
+                    self.showToast(
+                        self.settingsStore.tf(.findArchiveFailed, firstFailure.reason),
+                        isError: true
+                    )
+                }
+
+            case .failure(let error):
+                self.showToast(
+                    self.settingsStore.tf(.findArchiveFailed, error.localizedDescription),
+                    isError: true
+                )
+            }
+        }
     }
 
     func copySelectedBody() {
@@ -1354,6 +1439,7 @@ final class KnotFindController: ObservableObject {
         preferredIndexAfterReload = nil
         preferredSelectionPathAfterReload = nil
         isDeleting = false
+        isArchiving = false
         isSavingEdit = false
         isAppendingSupplement = false
         togglingPaths.removeAll()

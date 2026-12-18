@@ -70,10 +70,11 @@ final class AppState: ObservableObject {
     init() {
         let findController = KnotFindController(settingsStore: .shared)
         self.knotFindController = findController
-        self.knotCleanupController = KnotCleanupController(
+        let cleanup = KnotCleanupController(
             settingsStore: .shared,
             findController: findController
         )
+        self.knotCleanupController = cleanup
         self.isPanelPinned = UserDefaults.standard.bool(forKey: Self.panelPinnedDefaultsKey) // KNOT-HOOK
         loadPersistedSession()
         recoverInterruptedAgentRuns()
@@ -87,6 +88,9 @@ final class AppState: ObservableObject {
         }
         knotFindController.onCreateNoteFromQuery = { [weak self] query in
             self?.appendFindQueryToDraft(query)
+        }
+        knotFindController.onDidArchive = { [weak cleanup] run in
+            cleanup?.presentManualArchive(run)
         }
         knotCleanupController.onShowToast = { [weak self] message, isError in
             guard let self else { return }

@@ -423,53 +423,53 @@ struct MemoryImportanceTests {
         let today = "2027-01-20"
 
         let expiredDue = StoredMemoryEntry(
-            relativePath: "生活/2026-12-01-已过期琐事.md",
+            relativePath: "生活/已过期琐事.md",
             categoryFolder: "生活",
             note: makeNote(title: "已过期琐事", body: "普通已完成记录", importance: .low, expires: "2027-01-10")
         )
         let notExpired = StoredMemoryEntry(
-            relativePath: "生活/2026-12-25-未到期琐事.md",
+            relativePath: "生活/未到期琐事.md",
             categoryFolder: "生活",
             note: makeNote(title: "未到期琐事", body: "还没过期", importance: .low, expires: "2027-01-25")
         )
         let openTaskEntry = StoredMemoryEntry(
-            relativePath: "生活/2026-12-02-有未完成待办.md",
+            relativePath: "生活/有未完成待办.md",
             categoryFolder: "生活",
             note: makeNote(title: "有未完成待办", body: "- [ ] 还没办完的事", importance: .low, expires: "2027-01-01")
         )
         let futureDueEntry = StoredMemoryEntry(
-            relativePath: "生活/2026-12-03-有未来截止日.md",
+            relativePath: "生活/有未来截止日.md",
             categoryFolder: "生活",
             note: makeNote(title: "有未来截止日", body: "- [x] 已提前做完 📅 2027-02-01 ✅ 2027-01-05", importance: .low, expires: "2027-01-01")
         )
         let wikiReferenced = StoredMemoryEntry(
-            relativePath: "研发/2026-12-04-被双链引用.md",
+            relativePath: "研发/被双链引用.md",
             categoryFolder: "研发",
             note: makeNote(title: "被双链引用", body: "旧草稿", importance: .low, expires: "2027-01-01")
         )
         let pipeReferenced = StoredMemoryEntry(
-            relativePath: "研发/2026-12-05-被别名双链引用.md",
+            relativePath: "研发/被别名双链引用.md",
             categoryFolder: "研发",
             note: makeNote(title: "被别名双链引用", body: "旧草稿", importance: .low, expires: "2027-01-01")
         )
         let pathReferenced = StoredMemoryEntry(
-            relativePath: "研发/2026-12-06-带空格 引用.md",
+            relativePath: "研发/带空格 引用.md",
             categoryFolder: "研发",
             note: makeNote(title: "带空格 引用", body: "旧草稿", importance: .low, expires: "2027-01-01")
         )
         let excludedEntry = StoredMemoryEntry(
-            relativePath: "生活/2026-12-07-正在编辑.md",
+            relativePath: "生活/正在编辑.md",
             categoryFolder: "生活",
             note: makeNote(title: "正在编辑", body: "编辑中", importance: .low, expires: "2027-01-01")
         )
         let normalReferrer = StoredMemoryEntry(
-            relativePath: "工作/2026-12-15-汇总.md",
+            relativePath: "工作/汇总.md",
             categoryFolder: "工作",
             note: makeNote(
                 title: "汇总",
                 body: """
-                参见 [[2026-12-04-被双链引用]] 和 [[2026-12-05-被别名双链引用|别名]]，
-                以及 [链接](../研发/2026-12-06-带空格%20引用.md)。
+                参见 [[被双链引用]] 和 [[被别名双链引用|别名]]，
+                以及 [链接](../研发/带空格%20引用.md)。
                 """,
                 importance: .normal
             )
@@ -506,7 +506,7 @@ struct MemoryImportanceTests {
         // Confirmation threshold: 4 -> false, 5 -> true
         let fiveExpired: [StoredMemoryEntry] = (1...5).map { idx in
             StoredMemoryEntry(
-                relativePath: "生活/2026-12-0\(idx)-批量\(idx).md",
+                relativePath: "生活/批量\(idx).md",
                 categoryFolder: "生活",
                 note: makeNote(title: "批量\(idx)", body: "正文", importance: .low, expires: "2027-01-01")
             )
@@ -576,7 +576,7 @@ struct MemoryImportanceTests {
 
         // Archive tempSaved plus a missing path (missing path should be recorded in failures without stopping tempSaved)
         let archiveResult = try store.archiveMemoriesAndRebuildIndex(
-            relativePaths: [tempSaved.relativePath, "生活/2026-12-15-不存在.md"],
+            relativePaths: [tempSaved.relativePath, "生活/不存在.md"],
             taxonomy: taxonomy,
             language: .zhHans,
             now: archiveDate
@@ -643,6 +643,131 @@ struct MemoryImportanceTests {
         #expect(cappedLog.count == MemoryStore.maxCleanupLogEntries)
     }
 
+    @Test("Manual archive records reason .manual and restores high-importance file verbatim without rewriting")
+    func manualArchiveAndRestorePreservesFileVerbatim() throws {
+        let root = try makeTempDir("knot-manual-archive")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let createdDate = makeDate(year: 2026, month: 12, day: 15, hour: 10)
+        let archiveDate = makeDate(year: 2026, month: 12, day: 18, hour: 14)
+        let restoreDate = makeDate(year: 2026, month: 12, day: 19, hour: 9)
+
+        let store = MemoryStore(rootDirectory: root, now: { createdDate }, timeZone: utcPlus8, randomHex: { "d001" })
+        let saved = try store.saveAndRebuildIndex(
+            draft: MemoryDraft(
+                title: "核心架构决策",
+                category: "研发",
+                tags: ["架构"],
+                summary: "关键系统决策",
+                body: "保留原始 Markdown 内容，不要在恢复时改写。",
+                rawInput: "核心架构决策",
+                importance: .high
+            ),
+            taxonomy: taxonomy
+        ).saved
+
+        let originalContent = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        #expect(originalContent.contains("importance: high"))
+
+        let archiveResult = try store.archiveMemoriesAndRebuildIndex(
+            relativePaths: [saved.relativePath],
+            taxonomy: taxonomy,
+            language: .zhHans,
+            now: archiveDate,
+            reason: .manual
+        )
+
+        #expect(archiveResult.reason == .manual)
+        #expect(archiveResult.didRebuildIndex)
+        #expect(archiveResult.failures.isEmpty)
+        #expect(archiveResult.items.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: saved.fileURL.path))
+
+        let log = try store.loadCleanupLog()
+        #expect(log.count == 1)
+        #expect(log[0].reason == .manual)
+
+        let restoreStore = MemoryStore(rootDirectory: root, now: { restoreDate }, timeZone: utcPlus8)
+        let restored = try restoreStore.restoreArchivedRun(archiveResult, taxonomy: taxonomy, language: .zhHans)
+        #expect(restored.didRebuildIndex)
+        #expect(restored.failures.isEmpty)
+        #expect(restored.items.count == 1)
+        #expect(restored.items[0].restoredPath == saved.relativePath)
+        #expect(FileManager.default.fileExists(atPath: saved.fileURL.path))
+
+        let restoredContent = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        #expect(restoredContent == originalContent)
+        let restoredNote = FrontMatterCodec.decode(restoredContent)
+        #expect(restoredNote.importance == .high)
+    }
+
+    @Test("Legacy cleanup-log JSON without reason decodes with nil reason and restores as expired")
+    func legacyArchiveLogDecodesNilReasonAndRestoresAsExpired() throws {
+        let root = try makeTempDir("knot-legacy-archive-log")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let createdDate = makeDate(year: 2026, month: 12, day: 15, hour: 10)
+        let archiveDate = makeDate(year: 2027, month: 1, day: 20, hour: 10)
+        let restoreDate = makeDate(year: 2027, month: 1, day: 21, hour: 11)
+
+        let store = MemoryStore(rootDirectory: root, now: { createdDate }, timeZone: utcPlus8, randomHex: { "d002" })
+        let saved = try store.saveAndRebuildIndex(
+            draft: MemoryDraft(
+                title: "旧版到期记忆",
+                category: "生活",
+                body: "旧版日志测试正文。",
+                rawInput: "旧版日志",
+                importance: .low
+            ),
+            taxonomy: taxonomy
+        ).saved
+
+        let archiveResult = try store.archiveMemoriesAndRebuildIndex(
+            relativePaths: [saved.relativePath],
+            taxonomy: taxonomy,
+            language: .zhHans,
+            now: archiveDate
+        )
+        let archivedItem = try #require(archiveResult.items.first)
+
+        let legacyJSON = """
+        [
+          {
+            "timestamp": "2027-01-20T02:00:00Z",
+            "items": [
+              {
+                "originalPath": "\(archivedItem.originalPath)",
+                "archivedPath": "\(archivedItem.archivedPath)",
+                "title": "\(archivedItem.title)"
+              }
+            ],
+            "attachments": [],
+            "failures": []
+          }
+        ]
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedEntries = try decoder.decode([ArchiveLogEntry].self, from: Data(legacyJSON.utf8))
+        #expect(decodedEntries.count == 1)
+        let legacyEntry = decodedEntries[0]
+        #expect(legacyEntry.reason == nil)
+
+        let restoreStore = MemoryStore(rootDirectory: root, now: { restoreDate }, timeZone: utcPlus8)
+        let restored = try restoreStore.restoreArchivedRun(legacyEntry, taxonomy: taxonomy, language: .zhHans)
+        #expect(restored.didRebuildIndex)
+        #expect(restored.failures.isEmpty)
+        #expect(restored.items.count == 1)
+
+        let restoredMarkdown = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        let restoredNote = FrontMatterCodec.decode(restoredMarkdown)
+        #expect(restoredNote.importance == .normal)
+        #expect(restoredNote.expires == nil)
+        #expect(Int(restoredNote.updated.timeIntervalSince1970) == Int(restoreDate.timeIntervalSince1970))
+    }
+
     // MARK: - 8. Search Weighting & Filtering
 
     @Test("MemorySearch weights scores by importance, keeps title normal above body high, and filters search & recent")
@@ -651,22 +776,22 @@ struct MemoryImportanceTests {
         let earlierDate = makeDate(year: 2026, month: 12, day: 10, hour: 10)
 
         let bodyHigh = StoredMemoryEntry(
-            relativePath: "研发/2026-12-15-重要正文命中.md",
+            relativePath: "研发/重要正文命中.md",
             categoryFolder: "研发",
             note: makeNote(title: "重要记录", category: "研发", created: baseDate, body: "正文包含关键字：索引架构", importance: .high)
         )
         let bodyNormal = StoredMemoryEntry(
-            relativePath: "研发/2026-12-15-普通正文命中.md",
+            relativePath: "研发/普通正文命中.md",
             categoryFolder: "研发",
             note: makeNote(title: "普通记录", category: "研发", created: baseDate, body: "正文包含关键字：索引架构", importance: .normal)
         )
         let bodyLow = StoredMemoryEntry(
-            relativePath: "研发/2026-12-15-临时正文命中.md",
+            relativePath: "研发/临时正文命中.md",
             categoryFolder: "研发",
             note: makeNote(title: "临时记录", category: "研发", created: baseDate, body: "正文包含关键字：索引架构", importance: .low, expires: "2027-01-14")
         )
         let titleNormal = StoredMemoryEntry(
-            relativePath: "研发/2026-12-10-索引架构指南.md",
+            relativePath: "研发/索引架构指南.md",
             categoryFolder: "研发",
             note: makeNote(title: "索引架构指南", category: "研发", created: earlierDate, body: "正文不含该词", importance: .normal)
         )
@@ -683,12 +808,12 @@ struct MemoryImportanceTests {
 
         // Tie-breaking at identical weighted score (30 == 30): higher importance beats newer created date
         let tieHighOlder = StoredMemoryEntry(
-            relativePath: "研发/2026-12-01-同分重要旧.md",
+            relativePath: "研发/同分重要旧.md",
             categoryFolder: "研发",
             note: makeNote(title: "同分重要旧", category: "研发", summary: "包含同分词", created: earlierDate, body: "无", importance: .high)
         )
         let tieNormalNewer = StoredMemoryEntry(
-            relativePath: "研发/2026-12-15-同分普通新.md",
+            relativePath: "研发/同分普通新.md",
             categoryFolder: "研发",
             note: makeNote(title: "同分普通新", category: "研发", summary: "包含同分词", created: baseDate, body: "包含同分词", importance: .normal)
         )
@@ -725,7 +850,7 @@ struct MemoryImportanceTests {
 
         // 1. All normal -> output has no ★ section and no suffixes
         let normalEntry = StoredMemoryEntry(
-            relativePath: "工作/2026-12-15-普通条目.md",
+            relativePath: "工作/普通条目.md",
             categoryFolder: "工作",
             note: makeNote(title: "普通条目", category: "工作", tags: ["周会"], summary: "普通摘要", created: makeDate(day: 15), importance: .normal)
         )
@@ -737,7 +862,7 @@ struct MemoryImportanceTests {
 
         ## 工作
 
-        - 2026-12-15 [普通条目](工作/2026-12-15-普通条目.md) #周会 — 普通摘要
+        - 2026-12-15 [普通条目](工作/普通条目.md) #周会 — 普通摘要
 
         """)
 
@@ -748,13 +873,13 @@ struct MemoryImportanceTests {
             let cat = idx % 2 == 0 ? "研发" : "工作"
             let title = String(format: "重要-%02d", idx)
             mixedEntries.append(StoredMemoryEntry(
-                relativePath: "\(cat)/2026-12-\(String(format: "%02d", idx))-\(title).md",
+                relativePath: "\(cat)/\(title).md",
                 categoryFolder: cat,
                 note: makeNote(title: title, category: cat, created: date, importance: .high)
             ))
         }
         mixedEntries.append(StoredMemoryEntry(
-            relativePath: "生活/2026-12-18-快递码.md",
+            relativePath: "生活/快递码.md",
             categoryFolder: "生活",
             note: makeNote(title: "快递码", category: "生活", summary: "3号柜", created: makeDate(day: 18), importance: .low, expires: "2027-01-17")
         ))
@@ -769,7 +894,7 @@ struct MemoryImportanceTests {
         #expect(importantRows.count == 20)
         #expect(importantRows.first?.contains("[★ 重要-25]") == true)
         #expect(importantRows.last?.contains("[★ 重要-06]") == true)
-        #expect(zhIndex.contains("- 2026-12-18 [快递码](生活/2026-12-18-快递码.md) — 3号柜（临时，2027-01-17 到期）"))
+        #expect(zhIndex.contains("- 2026-12-18 [快递码](生活/快递码.md) — 3号柜（临时，2027-01-17 到期）"))
 
         // English rendering
         let enIndex = builder.renderIndex(entries: mixedEntries, taxonomy: Taxonomy.defaultTaxonomy(for: .en), language: .en)
@@ -957,7 +1082,7 @@ struct MemoryImportanceTests {
             ]),
         ]))
         #expect(rNormal["result"]?["isError"] == nil)
-        let normalFile = try String(contentsOf: root.appendingPathComponent("研发/2026-12-15-常规配置说明.md"), encoding: .utf8)
+        let normalFile = try String(contentsOf: root.appendingPathComponent("研发/常规配置说明.md"), encoding: .utf8)
         #expect(normalFile.contains("importance: normal"))
         #expect(!normalFile.contains("expires:"))
 
@@ -975,7 +1100,7 @@ struct MemoryImportanceTests {
             ]),
         ]))
         #expect(rLLM["result"]?["isError"] == nil)
-        let llmFile = try String(contentsOf: root.appendingPathComponent("生活/2026-12-15-模型建议临时.md"), encoding: .utf8)
+        let llmFile = try String(contentsOf: root.appendingPathComponent("生活/模型建议临时.md"), encoding: .utf8)
         #expect(llmFile.contains("importance: normal"))
         #expect(!llmFile.contains("expires:"))
 
@@ -995,7 +1120,7 @@ struct MemoryImportanceTests {
             ]),
         ]))
         #expect(rLow["result"]?["isError"] == nil)
-        let lowFile = try String(contentsOf: root.appendingPathComponent("研发/2026-12-15-临时端口测试.md"), encoding: .utf8)
+        let lowFile = try String(contentsOf: root.appendingPathComponent("研发/临时端口测试.md"), encoding: .utf8)
         #expect(lowFile.contains("importance: low"))
         #expect(lowFile.contains("expires: 2026-12-29"))
 
@@ -1060,7 +1185,7 @@ struct MemoryImportanceTests {
             "params": .object([
                 "name": .string("read_memory"),
                 "arguments": .object([
-                    "path": .string("研发/2026-12-15-临时端口测试.md"),
+                    "path": .string("研发/临时端口测试.md"),
                 ]),
             ]),
         ]))

@@ -108,6 +108,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isMovableByWindowBackground = true
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = false
+        // KNOT-HOOK: a pinned panel stays open, so also re-read the library when it becomes key again
+        // (e.g. after another app wrote memories through knot-mcp)
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPanelVisible, self.appState.knotFindController.isActive else { return }
+                self.appState.knotFindController.refreshSnapshotFromDisk()
+            }
+        }
         // KNOT-HOOK: panel and settings follow the Appearance setting (system / light / dark)
         appearanceObserver = knotSettings.$config
             .map(\.appearance)
@@ -460,6 +472,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if ProcessInfo.processInfo.environment["KNOT_DEBUG_SUPPLEMENT_FLOW"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.runDebugSupplementFlow()
+            }
+        }
+
+        // KNOT-HOOK: developer aid — rebuild INDEX.md / AGENTS.md 1s after launch and log outcome to stderr
+        if ProcessInfo.processInfo.environment["KNOT_DEBUG_REBUILD_INDEX"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self else { return }
+                switch self.appState.knotController.rebuildIndex() {
+                case .success(let count):
+                    let line = "[KNOT-INDEX-DEBUG] rebuilt=\(count)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                case .failure(let error):
+                    let line = "[KNOT-INDEX-DEBUG] error=\(error.localizedDescription)\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                }
+            }
+        }
+
+        // KNOT-HOOK: developer aid — enter Find, archive the first result, capture banner, then undo after 3s
+        if ProcessInfo.processInfo.environment["KNOT_DEBUG_ARCHIVE_FIRST"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.runDebugArchiveFirstFlow()
             }
         }
 
@@ -933,7 +967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // KNOT-HOOK: stay in Find mode when reopening in Find; otherwise focus composing input
         if appState.knotFindController.isActive {
             appState.pauseIdle()
-            appState.knotFindController.ensureSnapshotLoadedIfNeeded()
+            appState.knotFindController.refreshSnapshotFromDisk() // KNOT-HOOK: pick up memories written by MCP / Obsidian
             if appState.knotFindController.isEditing {
                 appState.knotFindController.requestEditFocus()
             } else if appState.knotFindController.isSupplementing {
@@ -1691,6 +1725,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             find.submitSupplementToAI()
+        }
+    }
+
+    // KNOT-HOOK: automated Find manual-archive + undo debug flow (KNOT_DEBUG_ARCHIVE_FIRST=1)
+    private func runDebugArchiveFirstFlow() {
+        if !isPanelVisible {
+            showPanel()
+        }
+        appState.knotFindController.enter()
+        waitForDebugFindResultsAndArchiveFirst(attempt: 0)
+    }
+
+    private func waitForDebugFindResultsAndArchiveFirst(attempt: Int) {
+        let find = appState.knotFindController
+        let ready = find.hasLoadedSnapshot && !find.isLoading && !find.results.isEmpty
+        if !ready && attempt < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.waitForDebugFindResultsAndArchiveFirst(attempt: attempt + 1)
+            }
+            return
+        }
+
+        guard let firstResult = find.results.first else {
+            let line = "[KNOT-ARCHIVE-DEBUG] error=no find results\n"
+            try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+            return
+        }
+
+        let targetPath = firstResult.relativePath
+        find.select(index: 0)
+        find.archive(relativePath: targetPath)
+        let archivedLine = "[KNOT-ARCHIVE-DEBUG] archived=\(targetPath)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(archivedLine.utf8))
+
+        if KnotDebugSnapshot.directory != nil {
+            waitForManualArchiveBannerAndCapture(attempt: 0)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self else { return }
+            self.appState.knotCleanupController.undoLastRun()
+            let undoLine = "[KNOT-ARCHIVE-DEBUG] undo-called\n"
+            try? FileHandle.standardError.write(contentsOf: Data(undoLine.utf8))
+        }
+    }
+
+    private func waitForManualArchiveBannerAndCapture(attempt: Int) {
+        let cleanup = appState.knotCleanupController
+        if cleanup.showUndoNotice, cleanup.lastRun?.reason == .manual {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                KnotDebugSnapshot.captureVisibleWindows(label: "manual-archive-banner")
+            }
+            return
+        }
+        guard attempt < 25 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.waitForManualArchiveBannerAndCapture(attempt: attempt + 1)
         }
     }
 

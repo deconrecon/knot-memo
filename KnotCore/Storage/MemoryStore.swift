@@ -3,7 +3,7 @@ import Foundation
 public struct SavedMemoryResult: Equatable, Sendable {
     public let note: MemoryNote
     public let fileURL: URL
-    /// Relative path under the memory root directory (e.g. `工作/2026-12-15-标题.md`).
+    /// Relative path under the memory root directory (e.g. `工作/标题.md`).
     public let relativePath: String
 
     public init(note: MemoryNote, fileURL: URL, relativePath: String) {
@@ -139,8 +139,14 @@ public final class MemoryStore: @unchecked Sendable {
         return "knot-\(stamp)-\(suffix)"
     }
 
-    /// Strips forbidden path characters (`/\:*?"<>|` and newlines) and truncates to `maxLength` characters.
-    public static func sanitizeTitleForFilename(_ title: String, maxLength: Int = 40) -> String {
+    /// Strips forbidden path characters (`/\:*?"<>|` and newlines), removes leading dots/whitespace
+    /// so files are never hidden, and truncates to `maxLength` characters. Falls back to `fallback`
+    /// (default `"untitled"`) when the cleaned result is empty.
+    public static func sanitizeTitleForFilename(
+        _ title: String,
+        maxLength: Int = 40,
+        fallback: String = "untitled"
+    ) -> String {
         let forbidden: Set<Character> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\0"]
         var filtered = ""
         filtered.reserveCapacity(title.count)
@@ -169,28 +175,32 @@ public final class MemoryStore: @unchecked Sendable {
             cleaned = String(cleaned.prefix(maxLength))
         }
 
-        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " .-"))
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".-")))
         if cleaned.isEmpty {
-            return "untitled"
+            var cleanedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleanedFallback.hasPrefix(".") {
+                cleanedFallback.removeFirst()
+                cleanedFallback = cleanedFallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            cleanedFallback = cleanedFallback.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".-")))
+            return cleanedFallback.isEmpty ? "untitled" : cleanedFallback
         }
         return cleaned
     }
 
-    /// Resolves a collision-free file URL: `YYYY-MM-DD-标题.md`, appending `-2`, `-3`, ... on conflict.
+    /// Resolves a collision-free file URL: `标题.md`, appending ` (2)`, ` (3)`, ... on conflict.
     public func resolveUniqueFileURL(
         in categoryDirectory: URL,
-        datePrefix: String,
         sanitizedTitle: String
     ) -> URL {
-        let baseName = "\(datePrefix)-\(sanitizedTitle)"
-        let primary = categoryDirectory.appendingPathComponent("\(baseName).md", isDirectory: false)
+        let primary = categoryDirectory.appendingPathComponent("\(sanitizedTitle).md", isDirectory: false)
         if !fileManager.fileExists(atPath: primary.path) {
             return primary
         }
 
         var counter = 2
         while true {
-            let candidate = categoryDirectory.appendingPathComponent("\(baseName)-\(counter).md", isDirectory: false)
+            let candidate = categoryDirectory.appendingPathComponent("\(sanitizedTitle) (\(counter)).md", isDirectory: false)
             if !fileManager.fileExists(atPath: candidate.path) {
                 return candidate
             }
@@ -633,26 +643,17 @@ public final class MemoryStore: @unchecked Sendable {
     private func resolveSaveTarget(
         for draft: MemoryDraft,
         taxonomy: Taxonomy,
-        language: ResolvedLanguage,
-        timestamp: Date
+        language: ResolvedLanguage
     ) -> PlannedSaveTarget {
         let resolvedCategory = taxonomy.resolveCategory(draft.category)
         let categoryDir = rootDirectory.appendingPathComponent(resolvedCategory, isDirectory: true)
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = timeZone
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        let datePrefix = dateFormatter.string(from: timestamp)
-
+        let untitled = L10n.untitledNote.text(language)
         let trimmedTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveTitle = trimmedTitle.isEmpty
-            ? L10n.untitledNote.text(language)
-            : trimmedTitle
-        let sanitizedTitle = Self.sanitizeTitleForFilename(effectiveTitle)
+        let effectiveTitle = trimmedTitle.isEmpty ? untitled : trimmedTitle
+        let sanitizedTitle = Self.sanitizeTitleForFilename(effectiveTitle, fallback: untitled)
         let fileURL = resolveUniqueFileURL(
             in: categoryDir,
-            datePrefix: datePrefix,
             sanitizedTitle: sanitizedTitle
         )
         let relativePath = "\(resolvedCategory)/\(fileURL.lastPathComponent)"
@@ -665,7 +666,7 @@ public final class MemoryStore: @unchecked Sendable {
         )
     }
 
-    /// Returns the relative path where `draft` would be saved right now, including collision suffixes (`-2`, `-3`, ...).
+    /// Returns the relative path where `draft` would be saved right now, including collision suffixes (` (2)`, ` (3)`, ...).
     public func plannedRelativePath(
         for draft: MemoryDraft,
         taxonomy: Taxonomy,
@@ -674,8 +675,7 @@ public final class MemoryStore: @unchecked Sendable {
         resolveSaveTarget(
             for: draft,
             taxonomy: taxonomy,
-            language: language,
-            timestamp: now()
+            language: language
         ).relativePath
     }
 
@@ -692,8 +692,7 @@ public final class MemoryStore: @unchecked Sendable {
         let target = resolveSaveTarget(
             for: draft,
             taxonomy: taxonomy,
-            language: language,
-            timestamp: timestamp
+            language: language
         )
         try fileManager.createDirectory(at: target.categoryDir, withIntermediateDirectories: true)
 

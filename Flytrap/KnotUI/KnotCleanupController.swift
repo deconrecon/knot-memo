@@ -242,6 +242,12 @@ final class KnotCleanupController: ObservableObject {
         }
     }
 
+    func presentManualArchive(_ run: ArchiveRunResult) {
+        guard !run.items.isEmpty else { return }
+        lastRun = run
+        showUndoNotice = true
+    }
+
     func dismissUndoNotice() {
         showUndoNotice = false
     }

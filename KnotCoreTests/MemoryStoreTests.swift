@@ -40,7 +40,7 @@ struct MemoryStoreTests {
         #expect(MemoryStore.sanitizeTitleForFilename(onlyForbidden) == "untitled")
     }
 
-    @Test("Generates deterministic IDs and deduplicates colliding filenames with -2, -3")
+    @Test("Generates deterministic IDs and deduplicates colliding filenames with (2), (3)")
     func saveAndDeduplicateFilenames() throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -71,9 +71,9 @@ struct MemoryStoreTests {
         let third = try store.save(draft: draft, taxonomy: taxonomy)
 
         #expect(first.note.id == "knot-20261215-142301-7f3a")
-        #expect(first.relativePath == "工作/2026-12-15-端口分工：8000 只查状态.md")
-        #expect(second.relativePath == "工作/2026-12-15-端口分工：8000 只查状态-2.md")
-        #expect(third.relativePath == "工作/2026-12-15-端口分工：8000 只查状态-3.md")
+        #expect(first.relativePath == "工作/端口分工：8000 只查状态.md")
+        #expect(second.relativePath == "工作/端口分工：8000 只查状态 (2).md")
+        #expect(third.relativePath == "工作/端口分工：8000 只查状态 (3).md")
         #expect(first.note.tags == ["本地模型", "网关"])
         #expect(first.note.model == "sample-model")
 
@@ -259,17 +259,17 @@ struct MemoryStoreTests {
 
         let planned1 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
         let saved1 = try store.save(draft: draft, taxonomy: taxonomy)
-        #expect(planned1 == "生活/2026-12-15-2026-12-23 洗牙.md")
+        #expect(planned1 == "生活/2026-12-23 洗牙.md")
         #expect(planned1 == saved1.relativePath)
 
         let planned2 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
         let saved2 = try store.save(draft: draft, taxonomy: taxonomy)
-        #expect(planned2 == "生活/2026-12-15-2026-12-23 洗牙-2.md")
+        #expect(planned2 == "生活/2026-12-23 洗牙 (2).md")
         #expect(planned2 == saved2.relativePath)
 
         let planned3 = store.plannedRelativePath(for: draft, taxonomy: taxonomy)
         let saved3 = try store.save(draft: draft, taxonomy: taxonomy)
-        #expect(planned3 == "生活/2026-12-15-2026-12-23 洗牙-3.md")
+        #expect(planned3 == "生活/2026-12-23 洗牙 (3).md")
         #expect(planned3 == saved3.relativePath)
 
         // Unknown category falls back to Inbox consistently
@@ -281,7 +281,7 @@ struct MemoryStoreTests {
         )
         let plannedFallback = store.plannedRelativePath(for: unknownCatDraft, taxonomy: taxonomy)
         let savedFallback = try store.save(draft: unknownCatDraft, taxonomy: taxonomy)
-        #expect(plannedFallback == "收件箱/2026-12-15-未命名记忆.md")
+        #expect(plannedFallback == "收件箱/未命名记忆.md")
         #expect(plannedFallback == savedFallback.relativePath)
     }
 
@@ -323,5 +323,131 @@ struct MemoryStoreTests {
         #expect(try Data(contentsOf: file1) == payload1)
         #expect(try Data(contentsOf: file2) == payload2)
         #expect(try Data(contentsOf: file3) == payload3)
+    }
+
+    @Test("New memory filename equals title without date prefix and deduplicates with (2), (3)")
+    func titleOnlyFilenameAndParenthesizedCollisions() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate(day: 15) },
+            timeZone: utcPlus8,
+            randomHex: { "1111" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let draft = MemoryDraft(
+            title: "项目周会纪要",
+            category: "工作",
+            body: "周会内容。",
+            rawInput: "周会内容。"
+        )
+
+        let first = try store.save(draft: draft, taxonomy: taxonomy)
+        let second = try store.save(draft: draft, taxonomy: taxonomy)
+        let third = try store.save(draft: draft, taxonomy: taxonomy)
+
+        #expect(first.relativePath == "工作/项目周会纪要.md")
+        #expect(first.fileURL.lastPathComponent == "项目周会纪要.md")
+        #expect(second.relativePath == "工作/项目周会纪要 (2).md")
+        #expect(third.relativePath == "工作/项目周会纪要 (3).md")
+    }
+
+    @Test("Strips leading dots/spaces to avoid hidden files and falls back for dot-only or blank titles")
+    func leadingDotsAndFallbackFilename() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate(day: 15) },
+            timeZone: utcPlus8,
+            randomHex: { "2222" }
+        )
+        let zhTaxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        // Leading dot title becomes non-hidden and stays discoverable by loadAllMemories()
+        let dotTitleSaved = try store.save(
+            draft: MemoryDraft(
+                title: ".zshrc 配置",
+                category: "研发",
+                body: "导出 PATH 配置。",
+                rawInput: ".zshrc 配置"
+            ),
+            taxonomy: zhTaxonomy,
+            language: .zhHans
+        )
+        #expect(dotTitleSaved.relativePath == "研发/zshrc 配置.md")
+        #expect(!dotTitleSaved.fileURL.lastPathComponent.hasPrefix("."))
+
+        let loaded = try store.loadAllMemories()
+        #expect(loaded.contains(where: { $0.relativePath == "研发/zshrc 配置.md" }))
+
+        // Dot-only and whitespace-only titles fall back to localized untitled name
+        let dotsOnlySaved = try store.save(
+            draft: MemoryDraft(
+                title: " . . . ",
+                category: "收件箱",
+                body: "全是点",
+                rawInput: "全是点"
+            ),
+            taxonomy: zhTaxonomy,
+            language: .zhHans
+        )
+        #expect(dotsOnlySaved.relativePath == "收件箱/未命名记忆.md")
+
+        let spacesOnlySaved = try store.save(
+            draft: MemoryDraft(
+                title: "   ",
+                category: "收件箱",
+                body: "全是空白",
+                rawInput: "全是空白"
+            ),
+            taxonomy: zhTaxonomy,
+            language: .zhHans
+        )
+        #expect(spacesOnlySaved.relativePath == "收件箱/未命名记忆 (2).md")
+
+        // English fallback name for dot-only title
+        let enTaxonomy = Taxonomy.defaultTaxonomy(for: .en)
+        let enDotsSaved = try store.save(
+            draft: MemoryDraft(
+                title: "...",
+                category: "Inbox",
+                body: "Dots only",
+                rawInput: "Dots only"
+            ),
+            taxonomy: enTaxonomy,
+            language: .en
+        )
+        #expect(enDotsSaved.relativePath == "Inbox/Untitled Memory.md")
+    }
+
+    @Test("Preserves date inside title verbatim without stripping or prepending another date")
+    func titleWithDateIsPreservedVerbatim() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MemoryStore(
+            rootDirectory: root,
+            now: { fixedDate(day: 15) },
+            timeZone: utcPlus8,
+            randomHex: { "3333" }
+        )
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let saved = try store.save(
+            draft: MemoryDraft(
+                title: "2026-12-23 洗牙",
+                category: "生活",
+                body: "下周三下午三点洗牙。",
+                rawInput: "下周三洗牙"
+            ),
+            taxonomy: taxonomy,
+            language: .zhHans
+        )
+        #expect(saved.relativePath == "生活/2026-12-23 洗牙.md")
+        #expect(saved.fileURL.lastPathComponent == "2026-12-23 洗牙.md")
     }
 }

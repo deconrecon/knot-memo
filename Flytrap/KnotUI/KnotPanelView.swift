@@ -615,7 +615,7 @@ struct KnotPanelShellView: View {
                       !run.items.isEmpty {
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
-                        Text(settings.tf(.cleanupArchivedNotice, run.items.count))
+                        Text(archiveUndoNoticeText(for: run))
                             .font(.system(size: 12.5))
                             .foregroundColor(theme.text)
                             .lineLimit(1)
@@ -650,6 +650,20 @@ struct KnotPanelShellView: View {
                         .frame(height: 1)
                 }
             }
+        }
+    }
+
+    private func archiveUndoNoticeText(for run: ArchiveRunResult) -> String {
+        switch run.reason {
+        case .manual:
+            if run.items.count == 1, let first = run.items.first {
+                let trimmedTitle = first.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = trimmedTitle.isEmpty ? settings.t(.untitledNote) : trimmedTitle
+                return settings.tf(.cleanupManualArchivedOne, title)
+            }
+            return settings.tf(.cleanupManualArchivedCount, run.items.count)
+        case .expired:
+            return settings.tf(.cleanupArchivedNotice, run.items.count)
         }
     }
 

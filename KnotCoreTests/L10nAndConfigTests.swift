@@ -58,8 +58,8 @@ struct L10nAndConfigTests {
 
     @Test("Formats parameterized L10n strings in Chinese and English")
     func l10nFormattingAndLanguageResolution() {
-        #expect(L10n.savedToast.formatted(.zhHans, "工作/2026-12-15-测试.md") == "已存入 工作/2026-12-15-测试.md")
-        #expect(L10n.savedToast.formatted(.en, "Work/2026-12-15-Test.md") == "Saved to Work/2026-12-15-Test.md")
+        #expect(L10n.savedToast.formatted(.zhHans, "工作/测试.md") == "已存入 工作/测试.md")
+        #expect(L10n.savedToast.formatted(.en, "Work/Test.md") == "Saved to Work/Test.md")
         #expect(L10n.errorCategoryLimitReached.formatted(.zhHans, 15) == "类目数量已达上限（最多 15 个）")
         #expect(L10n.errorCategoryLimitReached.formatted(.en, 15) == "Category limit reached (max 15)")
 

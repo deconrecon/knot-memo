@@ -223,7 +223,7 @@ struct MemoryTrashTests {
         let store = MemoryStore(rootDirectory: root, now: { fixedDate() }, timeZone: utcPlus8)
         let (_, trashHandler) = makeTrashHandler(in: root)
 
-        let missingPath = "生活/2026-12-15-不存在.md"
+        let missingPath = "生活/不存在.md"
         #expect(throws: MemoryTrashError.notFound(missingPath)) {
             _ = try store.trashMemoryAndRebuildIndex(
                 relativePath: missingPath,

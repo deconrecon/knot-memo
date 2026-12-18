@@ -161,9 +161,9 @@ public enum L10n: String, CaseIterable, Sendable {
     case hintComposingNoLLM = "未配置接口 · ⌘⇧↩ 直接存"
     case hintGrillingShortcuts = "⌘↩ 提交 · ⌘K 直接起草 · ⌘⇧↩ 直接存"
     case hintPreviewShortcuts = "⌘↩ 保存 · ⌘R 重新生成"
-    case hintClickToRevealInFinder = "点击在访达中显示"
+    case hintClickToRevealInFinder = "点击在 Finder 中显示"
     case actionOpenSettings = "前往设置"
-    case actionRevealInFinder = "在访达中显示"
+    case actionRevealInFinder = "在 Finder 中显示"
     case tagsPlaceholder = "用逗号分隔，例如：工具, 方案"
     case summaryPlaceholder = "一句话摘要（可选）"
     case titlePlaceholder = "输入标题…"
@@ -407,6 +407,13 @@ public enum L10n: String, CaseIterable, Sendable {
     case settingsDaysValue = "%d 天"
     case settingsAllowAITemporary = "允许 AI 建议“临时”"
     case settingsArchiveFolder = "归档文件夹"
+
+    // Find reveal & manual archive (C14)
+    case findActionArchive = "归档"
+    case findFileNotFound = "文件不存在"
+    case findArchiveFailed = "归档失败：%@"
+    case cleanupManualArchivedOne = "已归档「%@」"
+    case cleanupManualArchivedCount = "已归档 %d 条记忆"
 
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
@@ -750,6 +757,12 @@ public enum L10n: String, CaseIterable, Sendable {
         case .settingsDaysValue: return "%d days"
         case .settingsAllowAITemporary: return "Allow AI to suggest “Temporary”"
         case .settingsArchiveFolder: return "Archive Folder"
+
+        case .findActionArchive: return "Archive"
+        case .findFileNotFound: return "File not found"
+        case .findArchiveFailed: return "Archive failed: %@"
+        case .cleanupManualArchivedOne: return "Archived “%@”"
+        case .cleanupManualArchivedCount: return "Archived %d memories"
         }
     }
 

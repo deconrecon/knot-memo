@@ -78,9 +78,9 @@ struct IndexBuilderTests {
         let indexText = try String(contentsOf: builder.indexFileURL, encoding: .utf8)
         #expect(indexText.contains("## 工作"))
         #expect(indexText.contains("## 收件箱"))
-        #expect(indexText.contains("- 2026-12-15 [新条目](工作/2026-12-15-新条目.md) #本地模型 #网关 — 端口分工说明"))
-        #expect(indexText.contains("- 2026-12-10 [旧条目](工作/2026-12-10-旧条目.md) #周会 — 上周会议记录"))
-        #expect(indexText.contains("- 2026-12-14 [待整理事项](收件箱/2026-12-14-待整理事项.md) — 随手记下"))
+        #expect(indexText.contains("- 2026-12-15 [新条目](工作/新条目.md) #本地模型 #网关 — 端口分工说明"))
+        #expect(indexText.contains("- 2026-12-10 [旧条目](工作/旧条目.md) #周会 — 上周会议记录"))
+        #expect(indexText.contains("- 2026-12-14 [待整理事项](收件箱/待整理事项.md) — 随手记下"))
 
         // Verify newest comes before oldest inside 工作
         let newerRange = try #require(indexText.range(of: "新条目"))
@@ -111,6 +111,8 @@ struct IndexBuilderTests {
         #expect(created.contains("status"))
         #expect(created.contains("model"))
         #expect(created.contains("默认只读"))
+        #expect(created.contains("<类目>/标题.md"))
+        #expect(!created.contains("YYYY-MM-DD-标题.md"))
 
         // 2. Add user text before and after markers, then update taxonomy
         let userPrefix = "# 我的自定义前置说明\n\n不要动这里。\n\n"

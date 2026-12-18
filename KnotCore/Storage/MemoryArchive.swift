@@ -32,23 +32,31 @@ public struct ArchiveFailureItem: Codable, Equatable, Sendable {
     }
 }
 
+public enum ArchiveReason: String, Codable, Equatable, Sendable {
+    case expired
+    case manual
+}
+
 /// Persistent log record written to `.knot/cleanup-log.json` for each archive run.
 public struct ArchiveLogEntry: Codable, Equatable, Sendable {
     public let timestamp: Date
     public let items: [ArchivedMemoryItem]
     public let attachments: [ArchivedAttachmentMove]
     public let failures: [ArchiveFailureItem]
+    public let reason: ArchiveReason?
 
     public init(
         timestamp: Date,
         items: [ArchivedMemoryItem],
         attachments: [ArchivedAttachmentMove] = [],
-        failures: [ArchiveFailureItem] = []
+        failures: [ArchiveFailureItem] = [],
+        reason: ArchiveReason? = .expired
     ) {
         self.timestamp = timestamp
         self.items = items
         self.attachments = attachments
         self.failures = failures
+        self.reason = reason
     }
 }
 
@@ -59,6 +67,7 @@ public struct ArchiveRunResult: Sendable {
     public let attachments: [ArchivedAttachmentMove]
     public let failures: [ArchiveFailureItem]
     public let indexError: Error?
+    public let reason: ArchiveReason
 
     public var didRebuildIndex: Bool {
         indexError == nil
@@ -69,7 +78,8 @@ public struct ArchiveRunResult: Sendable {
             timestamp: timestamp,
             items: items,
             attachments: attachments,
-            failures: failures
+            failures: failures,
+            reason: reason
         )
     }
 
@@ -78,13 +88,15 @@ public struct ArchiveRunResult: Sendable {
         items: [ArchivedMemoryItem],
         attachments: [ArchivedAttachmentMove] = [],
         failures: [ArchiveFailureItem] = [],
-        indexError: Error? = nil
+        indexError: Error? = nil,
+        reason: ArchiveReason = .expired
     ) {
         self.timestamp = timestamp
         self.items = items
         self.attachments = attachments
         self.failures = failures
         self.indexError = indexError
+        self.reason = reason
     }
 }
 
@@ -170,7 +182,8 @@ public extension MemoryStore {
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
         now runDate: Date? = nil,
-        indexBuilder: IndexBuilder? = nil
+        indexBuilder: IndexBuilder? = nil,
+        reason: ArchiveReason = .expired
     ) throws -> ArchiveRunResult {
         let timestamp = runDate ?? self.now()
         let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
@@ -301,7 +314,8 @@ public extension MemoryStore {
                 items: archivedItems,
                 attachments: archivedAttachments,
                 failures: failures,
-                indexError: capturedIndexError
+                indexError: capturedIndexError,
+                reason: reason
             )
             try appendCleanupLogEntry(result.logEntry)
             return result
@@ -309,7 +323,8 @@ public extension MemoryStore {
     }
 
     /// Restores memories and attachments archived in `run` back to their original vault locations,
-    /// resets restored memories to `.normal` (removing `expires` and updating `updated`), and rebuilds the index once.
+    /// resetting `.expired` runs to `.normal` (removing `expires` and updating `updated`) while leaving
+    /// `.manual` runs verbatim, and rebuilds the index once.
     func restoreArchivedRun(
         _ run: ArchiveRunResult,
         taxonomy: Taxonomy,
@@ -327,7 +342,8 @@ public extension MemoryStore {
     }
 
     /// Restores memories and attachments recorded in `entry` back to their original vault locations,
-    /// resets restored memories to `.normal` (removing `expires` and updating `updated`), and rebuilds the index once.
+    /// resetting `.expired` (or legacy `nil`) runs to `.normal` (removing `expires` and updating `updated`)
+    /// while leaving `.manual` runs verbatim, and rebuilds the index once.
     func restoreArchivedRun(
         _ entry: ArchiveLogEntry,
         taxonomy: Taxonomy,
@@ -341,6 +357,7 @@ public extension MemoryStore {
             let timestamp = self.now()
             let canonicalRoot = rootDirectory.standardizedFileURL.path
             let canonicalArchiveRoot = archiveDirectoryURL.standardizedFileURL.path
+            let effectiveReason = entry.reason ?? .expired
 
             var restoredItems: [RestoredMemoryItem] = []
             var restoredAttachments: [ArchivedAttachmentMove] = []
@@ -367,32 +384,41 @@ public extension MemoryStore {
                     let targetURL = resolveArchiveCollisionFreeURL(for: primaryTarget)
                     try fileManager.moveItem(at: sourceURL, to: targetURL)
 
-                    let content = try String(contentsOf: targetURL, encoding: .utf8)
-                    let fallbackDate = (try? targetURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                        ?? Date(timeIntervalSince1970: 0)
-                    var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
-                    note = MemoryImportancePolicy.applying(
-                        .normal,
-                        to: note,
-                        now: timestamp,
-                        retentionDays: retentionDays,
-                        timeZone: timeZone
-                    )
-                    note.updated = timestamp
+                    let restoredTitle: String
+                    switch effectiveReason {
+                    case .expired:
+                        let content = try String(contentsOf: targetURL, encoding: .utf8)
+                        let fallbackDate = (try? targetURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                            ?? Date(timeIntervalSince1970: 0)
+                        var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+                        note = MemoryImportancePolicy.applying(
+                            .normal,
+                            to: note,
+                            now: timestamp,
+                            retentionDays: retentionDays,
+                            timeZone: timeZone
+                        )
+                        note.updated = timestamp
 
-                    var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
-                    if !markdown.hasSuffix("\n") {
-                        markdown += "\n"
+                        var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
+                        if !markdown.hasSuffix("\n") {
+                            markdown += "\n"
+                        }
+                        try markdown.write(to: targetURL, atomically: true, encoding: .utf8)
+
+                        let trimmed = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        restoredTitle = trimmed.isEmpty ? item.title : trimmed
+
+                    case .manual:
+                        restoredTitle = item.title
                     }
-                    try markdown.write(to: targetURL, atomically: true, encoding: .utf8)
 
                     let categoryFolder = targetDir.lastPathComponent
                     let restoredRelPath = "\(categoryFolder)/\(targetURL.lastPathComponent)"
-                    let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     restoredItems.append(RestoredMemoryItem(
                         archivedPath: item.archivedPath,
                         restoredPath: restoredRelPath,
-                        title: title.isEmpty ? item.title : title
+                        title: restoredTitle
                     ))
                 } catch {
                     failures.append(RestoreFailureItem(

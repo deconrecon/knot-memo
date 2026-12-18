@@ -64,10 +64,10 @@ struct KnotFlowReducerTests {
 
         (state, effects) = KnotFlowReducer.reduce(
             state: state,
-            event: .saveSucceeded(relativePath: "研发/2026-12-15-接口超时默认 120 秒.md"),
+            event: .saveSucceeded(relativePath: "研发/接口超时默认 120 秒.md"),
             policy: policy
         )
-        #expect(effects.contains(.notifySaved(relativePath: "研发/2026-12-15-接口超时默认 120 秒.md")))
+        #expect(effects.contains(.notifySaved(relativePath: "研发/接口超时默认 120 秒.md")))
         if case .composing(let composing) = state {
             #expect(composing.rawInput.isEmpty)
         } else {

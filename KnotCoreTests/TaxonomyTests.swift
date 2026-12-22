@@ -80,4 +80,71 @@ struct TaxonomyTests {
         #expect(reloaded.contains(name: "Reading"))
         #expect(reloaded.inboxName == "Inbox")
     }
+
+    @Test("Rejects assets (case-insensitive) as a category name")
+    func rejectsAssetsCategoryName() {
+        #expect(!Taxonomy.isValidCategoryName("assets"))
+        #expect(!Taxonomy.isValidCategoryName("Assets"))
+        #expect(!Taxonomy.isValidCategoryName("ASSETS"))
+
+        var taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        #expect(throws: TaxonomyError.invalidName) {
+            try taxonomy.addCategory(name: "Assets")
+        }
+        #expect(throws: TaxonomyError.invalidName) {
+            try taxonomy.addCategory(name: "assets")
+        }
+    }
+
+    @Test("TaxonomyStore.update preserves concurrent disk additions and throws unreadable without overwriting corrupt files")
+    func updatePreservesDiskChangesAndProtectsCorruptFile() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = TaxonomyStore(rootDirectory: root)
+        var initial = try store.loadOrCreate(defaultLanguage: .zhHans)
+        try initial.addCategory(name: "外部新增", description: "别处写入的类目")
+        try store.save(initial)
+
+        // Updating via store.update reads the latest disk taxonomy first, preserving "外部新增"
+        let updated = try store.update(defaultLanguage: .zhHans) { tax in
+            try tax.addCategory(name: "本地新增", description: "本次添加")
+        }
+        #expect(updated.contains(name: "外部新增"))
+        #expect(updated.contains(name: "本地新增"))
+
+        let reloaded = try store.loadOrCreate(defaultLanguage: .zhHans)
+        #expect(reloaded.contains(name: "外部新增"))
+        #expect(reloaded.contains(name: "本地新增"))
+
+        // Corrupt the file on disk: both loadOrCreate and update must throw .unreadable and leave the file intact
+        let corruptText = "{broken taxonomy json"
+        try corruptText.write(to: store.taxonomyFileURL, atomically: true, encoding: .utf8)
+
+        do {
+            _ = try store.loadOrCreate(defaultLanguage: .zhHans)
+            Issue.record("Expected TaxonomyError.unreadable from loadOrCreate")
+        } catch let error as TaxonomyError {
+            if case .unreadable = error {
+                // expected
+            } else {
+                Issue.record("Unexpected TaxonomyError: \(error)")
+            }
+        }
+
+        do {
+            _ = try store.update(defaultLanguage: .zhHans) { tax in
+                try tax.addCategory(name: "不应覆盖")
+            }
+            Issue.record("Expected TaxonomyError.unreadable from update")
+        } catch let error as TaxonomyError {
+            if case .unreadable = error {
+                // expected
+            } else {
+                Issue.record("Unexpected TaxonomyError: \(error)")
+            }
+        }
+
+        #expect(try String(contentsOf: store.taxonomyFileURL, encoding: .utf8) == corruptText)
+    }
 }

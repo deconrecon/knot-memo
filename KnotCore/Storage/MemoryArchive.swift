@@ -68,6 +68,7 @@ public struct ArchiveRunResult: Sendable {
     public let failures: [ArchiveFailureItem]
     public let indexError: Error?
     public let reason: ArchiveReason
+    public let logError: Error?
 
     public var didRebuildIndex: Bool {
         indexError == nil
@@ -89,7 +90,8 @@ public struct ArchiveRunResult: Sendable {
         attachments: [ArchivedAttachmentMove] = [],
         failures: [ArchiveFailureItem] = [],
         indexError: Error? = nil,
-        reason: ArchiveReason = .expired
+        reason: ArchiveReason = .expired,
+        logError: Error? = nil
     ) {
         self.timestamp = timestamp
         self.items = items
@@ -97,6 +99,36 @@ public struct ArchiveRunResult: Sendable {
         self.failures = failures
         self.indexError = indexError
         self.reason = reason
+        self.logError = logError
+    }
+
+    /// The part of this run that still can be restored after `result` (failed but present), or nil if nothing is left.
+    public func remaining(after result: RestoreResult) -> ArchiveRunResult? {
+        let restoredItemPaths = Set(result.items.map(\.archivedPath))
+        let missingPaths = Set(result.failures.filter(\.isMissing).map(\.path))
+
+        let remainingItems = items.filter {
+            !restoredItemPaths.contains($0.archivedPath) && !missingPaths.contains($0.archivedPath)
+        }
+
+        let restoredAttachmentArchivedPaths = Set(result.attachments.map(\.from))
+        let remainingAttachments = attachments.filter {
+            !restoredAttachmentArchivedPaths.contains($0.to) && !missingPaths.contains($0.to)
+        }
+
+        guard !remainingItems.isEmpty || !remainingAttachments.isEmpty else {
+            return nil
+        }
+
+        return ArchiveRunResult(
+            timestamp: timestamp,
+            items: remainingItems,
+            attachments: remainingAttachments,
+            failures: [],
+            indexError: nil,
+            reason: reason,
+            logError: nil
+        )
     }
 }
 
@@ -115,10 +147,12 @@ public struct RestoredMemoryItem: Equatable, Sendable {
 public struct RestoreFailureItem: Equatable, Sendable {
     public let path: String
     public let reason: String
+    public let isMissing: Bool
 
-    public init(path: String, reason: String) {
+    public init(path: String, reason: String, isMissing: Bool = false) {
         self.path = path
         self.reason = reason
+        self.isMissing = isMissing
     }
 }
 
@@ -253,7 +287,11 @@ public extension MemoryStore {
             }
 
             if !candidateAttachmentPaths.isEmpty {
-                let remainingContents = try loadAllRawMarkdownContents()
+                let scan = collectReferencingMarkdown()
+                let referenceIndex = AttachmentReferenceIndex(
+                    contents: scan.contents,
+                    hadUnreadable: scan.hadUnreadable
+                )
                 let canonicalRoot = rootDirectory.standardizedFileURL.path
 
                 for attPath in candidateAttachmentPaths {
@@ -262,9 +300,7 @@ public extension MemoryStore {
                           !attPath.hasPrefix("/") else {
                         continue
                     }
-                    let encoded = attPath.replacingOccurrences(of: " ", with: "%20")
-                    let stillUsed = remainingContents.contains { $0.contains(attPath) || $0.contains(encoded) }
-                    guard !stillUsed else { continue }
+                    guard !referenceIndex.isReferenced(attPath) else { continue }
 
                     let sourceURL = rootDirectory.appendingPathComponent(attPath, isDirectory: false).standardizedFileURL
                     guard sourceURL.path.hasPrefix(canonicalRoot + "/assets/"),
@@ -297,28 +333,35 @@ public extension MemoryStore {
                 }
             }
 
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
-                timeZone: timeZone
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
             )
-            var capturedIndexError: Error?
+
+            let logEntry = ArchiveLogEntry(
+                timestamp: timestamp,
+                items: archivedItems,
+                attachments: archivedAttachments,
+                failures: failures,
+                reason: reason
+            )
+            var capturedLogError: Error?
             do {
-                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+                try appendCleanupLogEntry(logEntry, now: timestamp)
             } catch {
-                capturedIndexError = error
+                capturedLogError = error
             }
 
-            let result = ArchiveRunResult(
+            return ArchiveRunResult(
                 timestamp: timestamp,
                 items: archivedItems,
                 attachments: archivedAttachments,
                 failures: failures,
                 indexError: capturedIndexError,
-                reason: reason
+                reason: reason,
+                logError: capturedLogError
             )
-            try appendCleanupLogEntry(result.logEntry)
-            return result
         }
     }
 
@@ -362,72 +405,9 @@ public extension MemoryStore {
             var restoredItems: [RestoredMemoryItem] = []
             var restoredAttachments: [ArchivedAttachmentMove] = []
             var failures: [RestoreFailureItem] = []
+            var renamedAttachments: [String: String] = [:]
 
-            for item in entry.items {
-                do {
-                    let sourceURL = try validatedArchivedURL(
-                        archivedPath: item.archivedPath,
-                        canonicalArchiveRoot: canonicalArchiveRoot
-                    )
-                    guard fileManager.fileExists(atPath: sourceURL.path) else {
-                        failures.append(RestoreFailureItem(
-                            path: item.archivedPath,
-                            reason: MemoryTrashError.notFound(item.archivedPath).localizedDescription
-                        ))
-                        continue
-                    }
-
-                    let primaryTarget = try validatedMemoryURL(relativePath: item.originalPath)
-                    let targetDir = primaryTarget.deletingLastPathComponent()
-                    try fileManager.createDirectory(at: targetDir, withIntermediateDirectories: true)
-
-                    let targetURL = resolveArchiveCollisionFreeURL(for: primaryTarget)
-                    try fileManager.moveItem(at: sourceURL, to: targetURL)
-
-                    let restoredTitle: String
-                    switch effectiveReason {
-                    case .expired:
-                        let content = try String(contentsOf: targetURL, encoding: .utf8)
-                        let fallbackDate = (try? targetURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                            ?? Date(timeIntervalSince1970: 0)
-                        var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
-                        note = MemoryImportancePolicy.applying(
-                            .normal,
-                            to: note,
-                            now: timestamp,
-                            retentionDays: retentionDays,
-                            timeZone: timeZone
-                        )
-                        note.updated = timestamp
-
-                        var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
-                        if !markdown.hasSuffix("\n") {
-                            markdown += "\n"
-                        }
-                        try markdown.write(to: targetURL, atomically: true, encoding: .utf8)
-
-                        let trimmed = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        restoredTitle = trimmed.isEmpty ? item.title : trimmed
-
-                    case .manual:
-                        restoredTitle = item.title
-                    }
-
-                    let categoryFolder = targetDir.lastPathComponent
-                    let restoredRelPath = "\(categoryFolder)/\(targetURL.lastPathComponent)"
-                    restoredItems.append(RestoredMemoryItem(
-                        archivedPath: item.archivedPath,
-                        restoredPath: restoredRelPath,
-                        title: restoredTitle
-                    ))
-                } catch {
-                    failures.append(RestoreFailureItem(
-                        path: item.archivedPath,
-                        reason: error.localizedDescription
-                    ))
-                }
-            }
-
+            // Restore attachments first so any collision renames can be reflected in the restored notes' links.
             for att in entry.attachments {
                 do {
                     let sourceURL = try validatedArchivedURL(
@@ -437,7 +417,8 @@ public extension MemoryStore {
                     guard fileManager.fileExists(atPath: sourceURL.path) else {
                         failures.append(RestoreFailureItem(
                             path: att.to,
-                            reason: MemoryTrashError.notFound(att.to).localizedDescription
+                            reason: MemoryTrashError.notFound(att.to).localizedDescription,
+                            isMissing: true
                         ))
                         continue
                     }
@@ -468,6 +449,9 @@ public extension MemoryStore {
                         from: att.to,
                         to: restoredRelPath
                     ))
+                    if restoredRelPath != origRel {
+                        renamedAttachments[origRel] = restoredRelPath
+                    }
                 } catch {
                     failures.append(RestoreFailureItem(
                         path: att.to,
@@ -476,17 +460,101 @@ public extension MemoryStore {
                 }
             }
 
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
-                timeZone: timeZone
-            )
-            var capturedIndexError: Error?
-            do {
-                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
-            } catch {
-                capturedIndexError = error
+            for item in entry.items {
+                do {
+                    let sourceURL = try validatedArchivedURL(
+                        archivedPath: item.archivedPath,
+                        canonicalArchiveRoot: canonicalArchiveRoot
+                    )
+                    guard fileManager.fileExists(atPath: sourceURL.path) else {
+                        failures.append(RestoreFailureItem(
+                            path: item.archivedPath,
+                            reason: MemoryTrashError.notFound(item.archivedPath).localizedDescription,
+                            isMissing: true
+                        ))
+                        continue
+                    }
+
+                    let primaryTarget = try validatedMemoryURL(relativePath: item.originalPath)
+                    let targetDir = primaryTarget.deletingLastPathComponent()
+                    try fileManager.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+                    let targetURL = resolveArchiveCollisionFreeURL(for: primaryTarget)
+                    try fileManager.moveItem(at: sourceURL, to: targetURL)
+
+                    let restoredTitle: String
+                    switch effectiveReason {
+                    case .expired:
+                        let (originalText, decodedNote, fallbackDate) = try readNote(at: targetURL)
+                        var note = decodedNote
+                        note = MemoryImportancePolicy.applying(
+                            .normal,
+                            to: note,
+                            now: timestamp,
+                            retentionDays: retentionDays,
+                            timeZone: timeZone
+                        )
+                        note.updated = timestamp
+                        if !renamedAttachments.isEmpty {
+                            note.body = AttachmentLinks.rewritingAssetLinks(
+                                in: note.body,
+                                renames: renamedAttachments
+                            )
+                        }
+
+                        let markdown = FrontMatterCodec.applying(
+                            note,
+                            to: originalText,
+                            fallbackDate: fallbackDate,
+                            timeZone: timeZone
+                        )
+                        try replaceFileContents(at: targetURL, with: markdown)
+
+                        let trimmed = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        restoredTitle = trimmed.isEmpty ? item.title : trimmed
+
+                    case .manual:
+                        if !renamedAttachments.isEmpty {
+                            let (originalText, decodedNote, fallbackDate) = try readNote(at: targetURL)
+                            let updatedBody = AttachmentLinks.rewritingAssetLinks(
+                                in: decodedNote.body,
+                                renames: renamedAttachments
+                            )
+                            if updatedBody != decodedNote.body {
+                                var note = decodedNote
+                                note.body = updatedBody
+                                let markdown = FrontMatterCodec.applying(
+                                    note,
+                                    to: originalText,
+                                    fallbackDate: fallbackDate,
+                                    timeZone: timeZone
+                                )
+                                try replaceFileContents(at: targetURL, with: markdown)
+                            }
+                        }
+                        restoredTitle = item.title
+                    }
+
+                    let categoryFolder = targetDir.lastPathComponent
+                    let restoredRelPath = "\(categoryFolder)/\(targetURL.lastPathComponent)"
+                    restoredItems.append(RestoredMemoryItem(
+                        archivedPath: item.archivedPath,
+                        restoredPath: restoredRelPath,
+                        title: restoredTitle
+                    ))
+                } catch {
+                    failures.append(RestoreFailureItem(
+                        path: item.archivedPath,
+                        reason: error.localizedDescription
+                    ))
+                }
             }
+
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
+            )
 
             return RestoreResult(
                 items: restoredItems,
@@ -534,11 +602,31 @@ public extension MemoryStore {
         }
     }
 
-    private func appendCleanupLogEntry(_ entry: ArchiveLogEntry) throws {
+    private func appendCleanupLogEntry(_ entry: ArchiveLogEntry, now timestamp: Date) throws {
         let metaDir = cleanupLogFileURL.deletingLastPathComponent()
         try fileManager.createDirectory(at: metaDir, withIntermediateDirectories: true)
 
-        var existing: [ArchiveLogEntry] = (try? loadCleanupLog()) ?? []
+        var existing: [ArchiveLogEntry] = []
+        if fileManager.fileExists(atPath: cleanupLogFileURL.path) {
+            do {
+                existing = try loadCleanupLog()
+            } catch {
+                let formatter = DateFormatter()
+                formatter.calendar = Calendar(identifier: .gregorian)
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = timeZone
+                formatter.dateFormat = "yyyyMMdd-HHmmss"
+                let stamp = formatter.string(from: timestamp)
+                let primaryBackupURL = metaDir.appendingPathComponent(
+                    "cleanup-log.corrupt-\(stamp).json",
+                    isDirectory: false
+                )
+                let backupURL = resolveArchiveCollisionFreeURL(for: primaryBackupURL)
+                try fileManager.moveItem(at: cleanupLogFileURL, to: backupURL)
+                existing = []
+            }
+        }
+
         existing.append(entry)
         if existing.count > Self.maxCleanupLogEntries {
             existing = Array(existing.suffix(Self.maxCleanupLogEntries))

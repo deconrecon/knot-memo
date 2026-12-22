@@ -10,13 +10,25 @@ enum CaptureMode: Equatable {
 @MainActor
 final class AppState: ObservableObject {
     @Published var currentSession = CaptureSession()
-    @Published var captureMode: CaptureMode = .vault
+    @Published var captureMode: CaptureMode = .vault {
+        didSet {
+            if captureMode != .agent {
+                pauseIdle()
+            }
+        }
+    }
     @Published var activeAgentDispatches = 0
     @Published var isDictating = false
     @Published var isFinalizingDictation = false
     @Published var audioLevel: Float = 0
-    /// Text that existed before the current dictation session started
+    /// Text that existed before the current dictation session started (or after a mid-dictation manual edit)
     private var textBeforeDictation: String?
+    /// Last full text written into the session by `updateTranscription(_:)`, used to detect manual edits
+    private var lastDictationWrittenFullText: String?
+    /// Last raw transcript string received from speech recognition
+    private var lastDictationRawTranscript: String = ""
+    /// Prefix of raw transcript already baked into `textBeforeDictation` when the user edited manually
+    private var committedDictationTranscriptPrefix: String = ""
     /// If the user submits while dictation is still finalizing, defer until final transcript arrives.
     private var pendingSubmitAfterDictation: CaptureMode?
     private var pendingDictationFlushTimer: Timer?
@@ -57,8 +69,8 @@ final class AppState: ObservableObject {
     private var toastTimer: Timer?
 
     private let appSupportDir: String = {
-        // KNOT-HOOK: store app support data under Knot
-        let dir = NSHomeDirectory() + "/Library/Application Support/Knot"
+        // KNOT-HOOK: store app support data under Knot (isolated under KNOT_DEBUG_ROOT when set)
+        let dir = KnotSettingsStore.appSupportDirectoryURL.path
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -89,8 +101,8 @@ final class AppState: ObservableObject {
         knotFindController.onCreateNoteFromQuery = { [weak self] query in
             self?.appendFindQueryToDraft(query)
         }
-        knotFindController.onDidArchive = { [weak cleanup] run in
-            cleanup?.presentManualArchive(run)
+        knotFindController.onDidArchive = { [weak cleanup] run, rootURL in
+            cleanup?.presentManualArchive(run, rootURL: rootURL)
         }
         knotCleanupController.onShowToast = { [weak self] message, isError in
             guard let self else { return }
@@ -104,12 +116,22 @@ final class AppState: ObservableObject {
 
     var hasContent: Bool { !currentSession.isEmpty }
 
+    private var isLegacyAgentModeActive: Bool {
+        captureMode == .agent && KnotSettingsStore.shared.config.enableLegacyAgentMode
+    }
+
     /// Call whenever the user does something — resets the idle countdown
     func resetIdle(showHint: Bool = false) {
-        isIdle = false
-        isAutoClosing = false
+        if isIdle { isIdle = false }
+        if isAutoClosing { isAutoClosing = false }
         idleTimer?.invalidate()
+        idleTimer = nil
         autoCloseTimer?.invalidate()
+        autoCloseTimer = nil
+
+        // KNOT-HOOK: idle hint and auto-close only apply to legacy Agent mode,
+        // never to Knot Capture or Find modes.
+        guard isLegacyAgentModeActive else { return }
 
         // Save hint only after typing, and only if there's content.
         // Timer.scheduledTimer callbacks run on the runloop they're scheduled
@@ -118,7 +140,7 @@ final class AppState: ObservableObject {
         if showHint && hasContent {
             idleTimer = Timer.scheduledTimer(withTimeInterval: idleDelay, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self = self else { return }
+                    guard let self = self, self.isLegacyAgentModeActive else { return }
                     self.isIdle = true
                     self.idleTimer = Timer.scheduledTimer(withTimeInterval: self.hintDuration, repeats: false) { [weak self] _ in
                         MainActor.assumeIsolated {
@@ -133,7 +155,8 @@ final class AppState: ObservableObject {
         if AppSettings.autoCloseEnabled {
             autoCloseTimer = Timer.scheduledTimer(withTimeInterval: autoCloseDelay, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.onDismiss?()
+                    guard let self = self, self.isLegacyAgentModeActive else { return }
+                    self.onDismiss?()
                 }
             }
         }
@@ -141,16 +164,23 @@ final class AppState: ObservableObject {
 
     func pauseIdle() {
         idleTimer?.invalidate()
+        idleTimer = nil
         autoCloseTimer?.invalidate()
-        isIdle = false
+        autoCloseTimer = nil
+        if isIdle { isIdle = false }
+        if isAutoClosing { isAutoClosing = false }
     }
 
     func startDictation() {
-        textBeforeDictation = currentTextContent()
+        let initial = currentTextContent()
+        textBeforeDictation = initial
+        lastDictationWrittenFullText = initial
+        lastDictationRawTranscript = ""
+        committedDictationTranscriptPrefix = ""
         isDictating = true
         idleTimer?.invalidate()
         autoCloseTimer?.invalidate()
-        isIdle = false
+        if isIdle { isIdle = false }
     }
 
     func beginStoppingDictation() {
@@ -167,6 +197,9 @@ final class AppState: ObservableObject {
     func stopDictation() {
         isDictating = false
         isFinalizingDictation = false
+        lastDictationWrittenFullText = nil
+        lastDictationRawTranscript = ""
+        committedDictationTranscriptPrefix = ""
         pendingDictationFlushTimer?.invalidate()
         pendingDictationFlushTimer = nil
         if let pendingMode = pendingSubmitAfterDictation {
@@ -219,11 +252,39 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Called by the transcription service — appends new speech after existing text.
+    /// Called by the transcription service — appends new speech after existing text,
+    /// preserving any manual edits the user made while dictation was active.
     func updateTranscription(_ transcribedText: String) {
         guard isDictating || pendingSubmitAfterDictation != nil else { return }
-        let prefix = textBeforeDictation ?? ""
-        let combined = prefix.isEmpty ? transcribedText : (prefix + "\n" + transcribedText)
+        let currentText = currentTextContent()
+        if let lastWritten = lastDictationWrittenFullText, currentText != lastWritten {
+            textBeforeDictation = currentText
+            committedDictationTranscriptPrefix = lastDictationRawTranscript
+        }
+
+        let deltaTranscript: String
+        if committedDictationTranscriptPrefix.isEmpty {
+            deltaTranscript = transcribedText
+        } else if transcribedText.hasPrefix(committedDictationTranscriptPrefix) {
+            deltaTranscript = String(transcribedText.dropFirst(committedDictationTranscriptPrefix.count))
+        } else {
+            deltaTranscript = String(transcribedText.dropFirst(min(committedDictationTranscriptPrefix.count, transcribedText.count)))
+        }
+
+        let base = textBeforeDictation ?? ""
+        let combined: String
+        if base.isEmpty {
+            combined = deltaTranscript
+        } else if deltaTranscript.isEmpty {
+            combined = base
+        } else if committedDictationTranscriptPrefix.isEmpty {
+            combined = base + "\n" + deltaTranscript
+        } else {
+            combined = base + deltaTranscript
+        }
+
+        lastDictationRawTranscript = transcribedText
+        lastDictationWrittenFullText = combined
         updateText(combined)
         // KNOT-HOOK: immediately mirror dictation output into Knot composing state
         knotController.syncDictatedText(combined)
@@ -473,8 +534,8 @@ final class AppState: ObservableObject {
         onStopDictation?()
         clearSession()
         deletePersistence()
-        restoreNextFailedDraftIfEmpty()
         knotController.handleDiscard() // KNOT-HOOK
+        restoreNextFailedDraftIfEmpty()
     }
 
     private func showToast(_ message: String, isError: Bool) {
@@ -493,6 +554,17 @@ final class AppState: ObservableObject {
             deletePersistence()
             return
         }
+        // KNOT-HOOK: text-only drafts in Knot mode are already persisted by pending-knot.json
+        if !KnotSettingsStore.shared.config.enableLegacyAgentMode {
+            let hasOnlyText = currentSession.items.allSatisfy { item in
+                if case .text = item { return true }
+                return false
+            }
+            if hasOnlyText {
+                deletePersistence()
+                return
+            }
+        }
         if let data = try? JSONEncoder().encode(currentSession) {
             try? data.write(to: URL(fileURLWithPath: persistencePath))
         }
@@ -509,11 +581,16 @@ final class AppState: ObservableObject {
     private func clearSession() {
         currentSession = CaptureSession()
         textBeforeDictation = nil
+        lastDictationWrittenFullText = nil
+        lastDictationRawTranscript = ""
+        committedDictationTranscriptPrefix = ""
         deletePersistence()
     }
 
     private func deletePersistence() {
-        try? FileManager.default.removeItem(atPath: persistencePath)
+        if FileManager.default.fileExists(atPath: persistencePath) {
+            try? FileManager.default.removeItem(atPath: persistencePath)
+        }
     }
 
     private func loadInflightRuns() -> [String: CaptureSession] {

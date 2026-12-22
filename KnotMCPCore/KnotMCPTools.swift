@@ -162,7 +162,7 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                     "properties": .object([
                         "path": .object([
                             "type": .string("string"),
-                            "description": .string("Relative path to a .md file under the memory root (e.g. 'Work/2026-12-15-note.md')."),
+                            "description": .string("Relative path to a .md file under the memory root (e.g. 'Work/note.md')."),
                         ]),
                     ]),
                     "required": .array([.string("path")]),
@@ -202,8 +202,12 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
     // MARK: - Tool Implementations
 
     private func handleRemember(arguments: [String: JSONValue]) async -> MCPToolResult {
-        guard let rootURL = environment.resolveRootDirectoryURL() else {
-            return missingRootDirectoryResult()
+        let rootURL: URL
+        switch resolveExistingRootDirectory() {
+        case .success(let url):
+            rootURL = url
+        case .failure(let errorResult):
+            return errorResult
         }
 
         guard let rawContent = arguments["content"]?.stringValue else {
@@ -405,6 +409,9 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 store: store,
                 content: content,
                 qaTurns: qaTurns,
+                requestedCategory: requestedCategory,
+                tags: tags,
+                summary: summary,
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
@@ -449,6 +456,9 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                     store: store,
                     content: content,
                     qaTurns: qaTurns,
+                    requestedCategory: requestedCategory,
+                    tags: tags,
+                    summary: summary,
                     taxonomy: taxonomy,
                     language: language,
                     callerSource: callerSource,
@@ -469,6 +479,17 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                     language: language,
                     allowTemporary: config.allowAITemporary
                 )
+                // Preserve caller-supplied category (when valid), tags (caller first, deduplicated), and summary.
+                if let req = requestedCategory, taxonomy.contains(name: req) {
+                    draft.category = taxonomy.resolveCategory(req)
+                    draft.suggestedNewCategory = nil
+                }
+                if !tags.isEmpty {
+                    draft.tags = Self.mergeTags(callerTags: tags, modelTags: draft.tags)
+                }
+                if let summary {
+                    draft.summary = summary
+                }
                 // MCP callers control importance explicitly; omitting it always defaults to .normal.
                 draft.importance = effectiveImportance
                 let outcome = try store.saveAndRebuildIndex(
@@ -497,6 +518,9 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 store: store,
                 content: content,
                 qaTurns: qaTurns,
+                requestedCategory: requestedCategory,
+                tags: tags,
+                summary: summary,
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
@@ -509,6 +533,9 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 store: store,
                 content: content,
                 qaTurns: qaTurns,
+                requestedCategory: requestedCategory,
+                tags: tags,
+                summary: summary,
                 taxonomy: taxonomy,
                 language: language,
                 callerSource: callerSource,
@@ -523,6 +550,9 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         store: MemoryStore,
         content: String,
         qaTurns: [QATurn],
+        requestedCategory: String?,
+        tags: [String],
+        summary: String?,
         taxonomy: Taxonomy,
         language: ResolvedLanguage,
         callerSource: String,
@@ -530,13 +560,26 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         retentionDays: Int,
         reason: String
     ) -> MCPToolResult {
+        let resolvedCategory: String
+        if let req = requestedCategory, taxonomy.contains(name: req) {
+            resolvedCategory = taxonomy.resolveCategory(req)
+        } else {
+            resolvedCategory = taxonomy.inboxName
+        }
+
         var rawDraft = FallbackDraftBuilder.buildRawDraft(
             rawInput: content,
             qaHistory: qaTurns,
             attachments: [],
-            inboxCategory: taxonomy.inboxName,
+            inboxCategory: resolvedCategory,
             language: language
         )
+        if !tags.isEmpty {
+            rawDraft.tags = Self.mergeTags(callerTags: tags, modelTags: [])
+        }
+        if let summary {
+            rawDraft.summary = summary
+        }
         rawDraft.importance = importance
         do {
             let outcome = try store.saveAndRebuildIndex(
@@ -547,8 +590,11 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
                 includeRawRecord: false,
                 retentionDays: retentionDays
             )
+            let savedHeader = resolvedCategory == taxonomy.inboxName
+                ? "Saved raw memory to Inbox (status: raw)."
+                : "Saved raw memory (status: raw)."
             var lines: [String] = [
-                "Saved raw memory to Inbox (status: raw).",
+                savedHeader,
                 "Path: \(outcome.saved.relativePath)",
                 "Category: \(outcome.saved.note.category)",
                 "Reason: \(reason)",
@@ -565,9 +611,30 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         }
     }
 
+    private static func mergeTags(callerTags: [String], modelTags: [String]) -> [String] {
+        var seen: Set<String> = []
+        var merged: [String] = []
+        for raw in callerTags + modelTags {
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cleaned.hasPrefix("#") {
+                cleaned.removeFirst()
+            }
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if seen.insert(cleaned.lowercased()).inserted {
+                merged.append(cleaned)
+            }
+        }
+        return merged
+    }
+
     private func handleSearchMemories(arguments: [String: JSONValue]) -> MCPToolResult {
-        guard let rootURL = environment.resolveRootDirectoryURL() else {
-            return missingRootDirectoryResult()
+        let rootURL: URL
+        switch resolveExistingRootDirectory() {
+        case .success(let url):
+            rootURL = url
+        case .failure(let errorResult):
+            return errorResult
         }
 
         guard let rawQuery = arguments["query"]?.stringValue else {
@@ -674,8 +741,12 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
     }
 
     private func handleReadMemory(arguments: [String: JSONValue]) -> MCPToolResult {
-        guard let rootURL = environment.resolveRootDirectoryURL() else {
-            return missingRootDirectoryResult()
+        let rootURL: URL
+        switch resolveExistingRootDirectory() {
+        case .success(let url):
+            rootURL = url
+        case .failure(let errorResult):
+            return errorResult
         }
 
         guard let rawPath = arguments["path"]?.stringValue else {
@@ -692,14 +763,14 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             )
         }
 
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.contains("\\") || trimmed.contains("\0") {
+        let pathSegments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        if trimmed.hasPrefix("/") || pathSegments.first == "~" || trimmed.contains("\\") || trimmed.contains("\0") {
             return MCPToolResult(
-                text: "Invalid path '\(trimmed)': absolute paths, '~', and backslashes are not allowed. Use a relative path inside the memory root (e.g. 'Work/2026-12-15-note.md').",
+                text: "Invalid path '\(trimmed)': absolute paths, '~', and backslashes are not allowed. Use a relative path inside the memory root (e.g. 'Work/note.md').",
                 isError: true
             )
         }
 
-        let pathSegments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
         if pathSegments.contains("..") {
             return MCPToolResult(
                 text: "Invalid path '\(trimmed)': parent directory traversal ('..') is not allowed.",
@@ -778,8 +849,12 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
     }
 
     private func handleListCategories() -> MCPToolResult {
-        guard let rootURL = environment.resolveRootDirectoryURL() else {
-            return missingRootDirectoryResult()
+        let rootURL: URL
+        switch resolveExistingRootDirectory() {
+        case .success(let url):
+            rootURL = url
+        case .failure(let errorResult):
+            return errorResult
         }
 
         let language = environment.resolveLanguage()
@@ -838,6 +913,20 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
         )
     }
 
+    private func resolveExistingRootDirectory() -> Result<URL, MCPToolResult> {
+        guard let rootURL = environment.resolveRootDirectoryURL() else {
+            return .failure(missingRootDirectoryResult())
+        }
+        let store = makeMemoryStore(rootURL: rootURL)
+        guard store.libraryExists else {
+            return .failure(MCPToolResult(
+                text: "Memory folder not found at \(rootURL.path). It may have been moved or renamed; open Knot Settings and choose it again.",
+                isError: true
+            ))
+        }
+        return .success(rootURL)
+    }
+
     private func missingRootDirectoryResult() -> MCPToolResult {
         MCPToolResult(
             text: "Memory root folder is not configured. Please open Knot Settings and select a memory folder first, or pass --root <path> / set the KNOT_ROOT environment variable.",
@@ -866,6 +955,8 @@ public final class KnotMCPToolExecutor: @unchecked Sendable {
             return "Model returned an empty response."
         case .invalidJSON:
             return "Model response could not be parsed as valid JSON."
+        case .outputTruncated:
+            return "Model output was cut off (max_tokens reached)."
         case .emptyModelList:
             return "Model list is empty."
         }

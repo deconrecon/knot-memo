@@ -55,20 +55,29 @@ final class EditableTextView: NSTextView {
         ownUndoManager.removeAllActions()
     }
 
+    /// KNOT-HOOK: commits any active IME marked text on the window's first responder NSTextView
+    /// before a mouse-clicked submit/save button runs, returning the full text if marked text was active.
+    @discardableResult
+    static func commitMarkedText(in window: NSWindow?) -> String? {
+        guard let textView = window?.firstResponder as? NSTextView,
+              textView.hasMarkedText() else {
+            return nil
+        }
+        textView.unmarkText()
+        textView.inputContext?.discardMarkedText()
+        textView.didChangeText()
+        return textView.string
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown,
-              event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command),
-              let chars = event.charactersIgnoringModifiers else {
+              let chars = event.charactersIgnoringModifiers?.lowercased() else {
             return super.performKeyEquivalent(with: event)
         }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
 
-        switch chars {
-        case "a": selectAll(nil); return true
-        case "c": copy(nil); return true
-        case "v": paste(nil); return true
-        case "x": cut(nil); return true
-        case "z":
-            if event.modifierFlags.contains(.shift) {
+        if chars == "z", (mods == .command || mods == [.command, .shift]) {
+            if mods.contains(.shift) {
                 if ownUndoManager.canRedo {
                     ownUndoManager.redo()
                 }
@@ -78,6 +87,17 @@ final class EditableTextView: NSTextView {
                 }
             }
             return true
+        }
+
+        guard mods == .command else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        switch chars {
+        case "a": selectAll(nil); return true
+        case "c": copy(nil); return true
+        case "v": paste(nil); return true
+        case "x": cut(nil); return true
         default:
             return super.performKeyEquivalent(with: event)
         }
@@ -286,6 +306,7 @@ struct CapturePanelTextView: NSViewRepresentable {
                 let selectedRanges = textView.selectedRanges
                 textView.string = text
                 didReplaceString = true
+                context.coordinator.hasPendingTextChange = true
                 let length = (text as NSString).length
                 let clampedRanges = selectedRanges.map { rangeValue -> NSValue in
                     let r = rangeValue.rangeValue
@@ -411,44 +432,83 @@ struct CapturePanelTextView: NSViewRepresentable {
         if scrollView.hasVerticalScroller != needsScroll {
             scrollView.hasVerticalScroller = needsScroll
         }
+        let currentTextLength = (textView.string as NSString).length
+        let currentSelection = textView.selectedRange()
+        let clipView = scrollView.contentView
+        let effectiveVisibleHeight = clipView.bounds.height > 1 ? clipView.bounds.height : clampedHeight
+
         // KNOT-HOOK: one-shot startsAtTop after initial sizing, plus clip-bounds clamping & caret visibility when scrollable
         if startsAtTop && !context.coordinator.hasAppliedInitialScrollToTop {
             context.coordinator.hasAppliedInitialScrollToTop = true
-            textView.setSelectedRange(NSRange(location: 0, length: 0))
-            scrollView.contentView.scroll(to: .zero)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            DispatchQueue.main.async { [weak scrollView, weak textView] in
+            let topSelection = NSRange(location: 0, length: 0)
+            textView.setSelectedRange(topSelection)
+            clipView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(clipView)
+            context.coordinator.lastScrollTextLength = currentTextLength
+            context.coordinator.lastScrollSelection = topSelection
+            context.coordinator.lastScrollVisibleHeight = effectiveVisibleHeight
+            context.coordinator.lastScrollClampedHeight = clampedHeight
+            context.coordinator.hasPendingTextChange = false
+            DispatchQueue.main.async { [weak scrollView, weak textView, weak coordinator = context.coordinator] in
                 guard let scrollView, let textView else { return }
-                textView.setSelectedRange(NSRange(location: 0, length: 0))
+                textView.setSelectedRange(topSelection)
                 scrollView.contentView.scroll(to: .zero)
                 scrollView.reflectScrolledClipView(scrollView.contentView)
+                let postHeight = scrollView.contentView.bounds.height
+                if postHeight > 1 {
+                    coordinator?.lastScrollVisibleHeight = postHeight
+                }
             }
         } else if !needsScroll {
-            if scrollView.contentView.bounds.origin.y != 0 {
-                scrollView.contentView.scroll(to: .zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+            if clipView.bounds.origin.y != 0 {
+                clipView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(clipView)
             }
+            context.coordinator.lastScrollTextLength = currentTextLength
+            context.coordinator.lastScrollSelection = currentSelection
+            context.coordinator.lastScrollVisibleHeight = effectiveVisibleHeight
+            context.coordinator.lastScrollClampedHeight = clampedHeight
+            context.coordinator.hasPendingTextChange = false
         } else {
-            let clipView = scrollView.contentView
             let constrained = clipView.constrainBoundsRect(clipView.bounds)
             if constrained.origin != clipView.bounds.origin {
                 clipView.scroll(to: constrained.origin)
                 scrollView.reflectScrolledClipView(clipView)
             }
-            if clipView.bounds.height > 1 {
-                textView.scrollRangeToVisible(textView.selectedRange())
-            }
-            if abs(clipView.bounds.height - clampedHeight) > 0.5 {
-                DispatchQueue.main.async { [weak scrollView, weak textView] in
-                    guard let scrollView, let textView else { return }
-                    let clipView = scrollView.contentView
-                    let constrained = clipView.constrainBoundsRect(clipView.bounds)
-                    if constrained.origin != clipView.bounds.origin {
-                        clipView.scroll(to: constrained.origin)
-                        scrollView.reflectScrolledClipView(clipView)
-                    }
-                    if clipView.bounds.height > 1 {
-                        textView.scrollRangeToVisible(textView.selectedRange())
+
+            let textLengthChanged = context.coordinator.lastScrollTextLength != currentTextLength
+            let selectionChanged = context.coordinator.lastScrollSelection != currentSelection
+            let visibleHeightChanged = context.coordinator.lastScrollVisibleHeight.map { abs($0 - effectiveVisibleHeight) > 0.5 } ?? true
+            let clampedHeightChanged = context.coordinator.lastScrollClampedHeight.map { abs($0 - clampedHeight) > 0.5 } ?? true
+            let shouldScrollToCaret = context.coordinator.hasPendingTextChange
+                || textLengthChanged
+                || selectionChanged
+                || visibleHeightChanged
+                || clampedHeightChanged
+
+            context.coordinator.lastScrollTextLength = currentTextLength
+            context.coordinator.lastScrollSelection = currentSelection
+            context.coordinator.lastScrollVisibleHeight = effectiveVisibleHeight
+            context.coordinator.lastScrollClampedHeight = clampedHeight
+            context.coordinator.hasPendingTextChange = false
+
+            if shouldScrollToCaret {
+                if clipView.bounds.height > 1 {
+                    textView.scrollRangeToVisible(currentSelection)
+                }
+                if abs(clipView.bounds.height - clampedHeight) > 0.5 {
+                    DispatchQueue.main.async { [weak scrollView, weak textView, weak coordinator = context.coordinator] in
+                        guard let scrollView, let textView else { return }
+                        let clipView = scrollView.contentView
+                        let constrained = clipView.constrainBoundsRect(clipView.bounds)
+                        if constrained.origin != clipView.bounds.origin {
+                            clipView.scroll(to: constrained.origin)
+                            scrollView.reflectScrolledClipView(clipView)
+                        }
+                        if clipView.bounds.height > 1 {
+                            textView.scrollRangeToVisible(textView.selectedRange())
+                            coordinator?.lastScrollVisibleHeight = clipView.bounds.height
+                        }
                     }
                 }
             }
@@ -483,6 +543,12 @@ struct CapturePanelTextView: NSViewRepresentable {
         var lastSentText: String? = nil // KNOT-HOOK
         var hasAppliedInitialScrollToTop: Bool = false // KNOT-HOOK
         var lastMeasuredHeight: CGFloat? = nil // KNOT-HOOK: last non-zero live measurement
+        // KNOT-HOOK: last state for which caret visibility was checked, preventing unrelated relayouts from pulling scroll back
+        var lastScrollTextLength: Int? = nil
+        var lastScrollSelection: NSRange? = nil
+        var lastScrollVisibleHeight: CGFloat? = nil
+        var lastScrollClampedHeight: CGFloat? = nil
+        var hasPendingTextChange: Bool = false
 
         init(_ parent: CapturePanelTextView) {
             self.parent = parent
@@ -492,12 +558,14 @@ struct CapturePanelTextView: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             let current = textView.string
             lastSentText = current // KNOT-HOOK
+            hasPendingTextChange = true // KNOT-HOOK
             parent.text = current
             textView.enclosingScrollView?.invalidateIntrinsicContentSize()
         }
 
         // KNOT-HOOK: re-measure while an input method composes (no textDidChange is posted then)
         func markedTextDidChange() {
+            hasPendingTextChange = true // KNOT-HOOK
             textView?.enclosingScrollView?.invalidateIntrinsicContentSize()
             parent.onLayoutInvalidated?()
         }

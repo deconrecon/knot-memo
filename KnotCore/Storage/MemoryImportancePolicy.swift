@@ -23,16 +23,7 @@ public enum MemoryImportancePolicy {
         retentionDays: Int = defaultRetentionDays,
         timeZone: TimeZone = .current
     ) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let targetDate = calendar.date(byAdding: .day, value: retentionDays, to: date) ?? date
-
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: targetDate)
+        FrontMatterCodec.formatLocalDateAddingDays(retentionDays, to: date, timeZone: timeZone)
     }
 
     /// Applies `importance` to `note`: writes `expires = now + retentionDays` for `.low`, and removes `expires` otherwise.
@@ -100,19 +91,14 @@ public enum MemoryImportancePolicy {
             }
         }
 
-        var calendar = Calendar(identifier: .gregorian)
-        let utc = TimeZone(secondsFromGMT: 0) ?? .current
-        calendar.timeZone = utc
+        let year = Int(bytes[0] - 48) * 1000
+            + Int(bytes[1] - 48) * 100
+            + Int(bytes[2] - 48) * 10
+            + Int(bytes[3] - 48)
+        let month = Int(bytes[5] - 48) * 10 + Int(bytes[6] - 48)
+        let day = Int(bytes[8] - 48) * 10 + Int(bytes[9] - 48)
 
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = utc
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-
-        guard let parsed = formatter.date(from: trimmed),
-              formatter.string(from: parsed) == trimmed else {
+        guard FrontMatterCodec.isValidCalendarDate(year: year, month: month, day: day) else {
             return nil
         }
         return trimmed

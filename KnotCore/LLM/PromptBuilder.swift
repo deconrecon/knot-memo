@@ -12,6 +12,8 @@ public struct ChatMessage: Codable, Equatable, Sendable {
 
 public struct PromptContext: Equatable, Sendable {
     public let rawInput: String
+    /// Original file names of the attachments saved with this memory. The model never sees their content.
+    public let attachmentNames: [String]
     public let qaHistory: [QATurn]
     public let taxonomy: Taxonomy
     public let frequentTags: [String]
@@ -23,6 +25,7 @@ public struct PromptContext: Equatable, Sendable {
 
     public init(
         rawInput: String,
+        attachmentNames: [String] = [],
         qaHistory: [QATurn] = [],
         taxonomy: Taxonomy,
         frequentTags: [String] = [],
@@ -33,6 +36,7 @@ public struct PromptContext: Equatable, Sendable {
         allowTemporary: Bool = true
     ) {
         self.rawInput = rawInput
+        self.attachmentNames = attachmentNames
         self.qaHistory = qaHistory
         self.taxonomy = taxonomy
         self.frequentTags = frequentTags
@@ -198,6 +202,16 @@ public enum PromptBuilder {
     public static func buildUserPrompt(context: PromptContext) -> String {
         var sections: [String] = []
         sections.append("<input>\n\(context.rawInput)\n</input>")
+
+        if !context.attachmentNames.isEmpty {
+            let names = context.attachmentNames.map { "- \($0)" }.joined(separator: "\n")
+            sections.append("""
+            <attachments>
+            随这条记录保存的附件，只能看到文件名，看不到内容，不要猜测内容。链接会自动附在正文后面，正文里不用再列。
+            \(names)
+            </attachments>
+            """)
+        }
 
         if !context.qaHistory.isEmpty {
             let qaLines = context.qaHistory.enumerated().map { idx, turn in

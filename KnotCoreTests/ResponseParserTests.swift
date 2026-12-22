@@ -125,4 +125,139 @@ struct ResponseParserTests {
             _ = try ResponseParser.parseModelText("这不是 JSON，只是普通聊天回复。")
         }
     }
+
+    @Test("Preserves <think>...</think> inside JSON body while stripping leading think blocks")
+    func preservesThinkTagsInsideJSONBody() throws {
+        let raw = """
+        <think>
+        这是前置思考：{"action":"ask","questions":["不要解析"]}
+        </think>
+        {"action":"draft","title":"思考标签说明","category":"研发","tags":["LLM"],"summary":"说明思考标签","body":"模型会输出 <think>推理过程</think> 再给答案"}
+        """
+        let action = try ResponseParser.parseModelText(raw)
+        if case .draft(let payload) = action {
+            #expect(payload.title == "思考标签说明")
+            #expect(payload.body == "模型会输出 <think>推理过程</think> 再给答案")
+        } else {
+            Issue.record("Expected draft action")
+        }
+
+        // Orphan </think> before JSON is stripped, while </think> inside JSON body is preserved
+        let orphanBefore = """
+        前置推理内容</think>
+        {"action":"draft","title":"孤立结束标签","category":"研发","tags":[],"summary":"摘要","body":"正文含 </think> 标签"}
+        """
+        let parsedOrphan = try ResponseParser.parseModelText(orphanBefore)
+        if case .draft(let payload) = parsedOrphan {
+            #expect(payload.body == "正文含 </think> 标签")
+        } else {
+            Issue.record("Expected draft action for orphan </think>")
+        }
+    }
+
+    @Test("Parses bare newlines/tabs inside JSON strings and preserves code fences in body")
+    func parsesBareNewlinesAndPreservesBodyCodeFences() throws {
+        let bareNewlinesWithCodeFence = "{\n"
+            + "\"action\": \"draft\",\n"
+            + "\"title\": \"脚本示例\",\n"
+            + "\"category\": \"研发\",\n"
+            + "\"tags\": [\"bash\"],\n"
+            + "\"summary\": \"包含裸换行与代码块的示例\",\n"
+            + "\"body\": \"第一行\n\t缩进第二行\n```bash\necho hello\n```\"\n"
+            + "}"
+
+        let action = try ResponseParser.parseModelText(bareNewlinesWithCodeFence)
+        if case .draft(let payload) = action {
+            #expect(payload.title == "脚本示例")
+            #expect(payload.body == "第一行\n\t缩进第二行\n```bash\necho hello\n```")
+        } else {
+            Issue.record("Expected draft action")
+        }
+    }
+
+    @Test("Rejects reasoning fallback on finish_reason=length, takes last complete JSON from thinking, and requires complete fields")
+    func thinkingContentStrictParsingRules() throws {
+        // 1. finish_reason == "length" with empty content and reasoning containing JSON -> throws .outputTruncated
+        let truncatedReasoningPayload: [String: Any] = [
+            "choices": [
+                [
+                    "finish_reason": "length",
+                    "message": [
+                        "content": "",
+                        "reasoning_content": #"先写个草稿：{"action":"draft","title":"残缺草稿","category":"工作","body":"半截"}"#,
+                    ],
+                ]
+            ]
+        ]
+        let truncatedData = try JSONSerialization.data(withJSONObject: truncatedReasoningPayload)
+        #expect(throws: LLMError.outputTruncated) {
+            _ = try ResponseParser.parseChatCompletionResponse(truncatedData)
+        }
+        #expect(throws: LLMError.outputTruncated) {
+            _ = try ResponseParser.parseSupplementResponse(truncatedData)
+        }
+
+        // 2. Non-truncated reasoning with TWO JSON objects takes the LAST one
+        let twoJSONPayload: [String: Any] = [
+            "choices": [
+                [
+                    "finish_reason": "stop",
+                    "message": [
+                        "content": "",
+                        "reasoning_content": """
+                        初稿：{"action":"draft","title":"初稿标题","category":"工作","body":"初稿正文"}
+                        修正后：{"action":"draft","title":"终稿标题","category":"研发","body":"终稿正文"}
+                        """,
+                    ],
+                ]
+            ]
+        ]
+        let twoJSONData = try JSONSerialization.data(withJSONObject: twoJSONPayload)
+        let parsedTwo = try ResponseParser.parseChatCompletionResponse(twoJSONData)
+        if case .draft(let draft) = parsedTwo {
+            #expect(draft.title == "终稿标题")
+            #expect(draft.body == "终稿正文")
+        } else {
+            Issue.record("Expected last draft from reasoning_content")
+        }
+
+        // 3. Thinking fallback missing `action` (organize) or missing `summary` (supplement) is rejected with empty rawOutput
+        let missingActionPayload: [String: Any] = [
+            "choices": [
+                [
+                    "finish_reason": "stop",
+                    "message": [
+                        "content": "",
+                        "reasoning_content": #"思考草稿：{"title":"缺action","body":"正文"}"#,
+                    ],
+                ]
+            ]
+        ]
+        let missingActionData = try JSONSerialization.data(withJSONObject: missingActionPayload)
+        do {
+            _ = try ResponseParser.parseChatCompletionResponse(missingActionData)
+            Issue.record("Expected invalidJSON when reasoning JSON lacks action")
+        } catch let error as LLMError {
+            #expect(error == .invalidJSON(rawOutput: ""))
+        }
+
+        let missingSummaryPayload: [String: Any] = [
+            "choices": [
+                [
+                    "finish_reason": "stop",
+                    "message": [
+                        "content": "",
+                        "reasoning_content": #"思考草稿：{"body":"只有正文没有摘要"}"#,
+                    ],
+                ]
+            ]
+        ]
+        let missingSummaryData = try JSONSerialization.data(withJSONObject: missingSummaryPayload)
+        do {
+            _ = try ResponseParser.parseSupplementResponse(missingSummaryData)
+            Issue.record("Expected invalidJSON when reasoning supplement JSON lacks summary")
+        } catch let error as LLMError {
+            #expect(error == .invalidJSON(rawOutput: ""))
+        }
+    }
 }

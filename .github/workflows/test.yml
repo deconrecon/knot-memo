@@ -31,6 +31,6 @@ jobs:
           swift build --product Flytrap
           swift build --product knot-mcp
 
-      # KnotCoreTests (swift-testing). The upstream FlytrapTests (XCTest) only run with KNOT_WITH_XCTEST=1.
+      # KnotCoreTests and KnotAppTests (swift-testing). The upstream FlytrapTests (XCTest) only run with KNOT_WITH_XCTEST=1.
       - name: swift test
         run: swift test

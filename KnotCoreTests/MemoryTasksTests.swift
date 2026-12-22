@@ -335,4 +335,65 @@ struct MemoryTasksTests {
         #expect(systemPrompt.contains("- [ ]"))
         #expect(systemPrompt.contains("📅"))
     }
+
+    @Test("MarkdownFenceTracker handles tildes, 4-backtick outer fences, inline backticks, and indentation")
+    func markdownFenceTrackerRules() {
+        var tracker = MarkdownFenceTracker()
+
+        // Inline ```json``` on one line must NOT open a fence
+        #expect(tracker.consume("```json```") == .text)
+        #expect(tracker.consume("普通文本") == .text)
+
+        // Tilde fence ~~~ ignores backticks inside and closes on ~~~
+        #expect(tracker.consume("~~~swift") == .fenceDelimiter)
+        #expect(tracker.consume("```") == .code)
+        #expect(tracker.consume("let x = 1") == .code)
+        #expect(tracker.consume("~~~  ") == .fenceDelimiter)
+        #expect(tracker.consume("回到正文") == .text)
+
+        // 4 backticks wrapping 3 backticks
+        #expect(tracker.consume("  ````markdown") == .fenceDelimiter)
+        #expect(tracker.consume("  ```swift") == .code)
+        #expect(tracker.consume("  - [ ] 围栏内不算待办") == .code)
+        #expect(tracker.consume("  ```") == .code)
+        #expect(tracker.consume("  ````") == .fenceDelimiter)
+        #expect(tracker.consume("围栏外文本") == .text)
+    }
+
+    @Test("MemoryTasks parses and toggles tasks in user sections appended after ## 原始记录")
+    func tasksAfterRawRecordSectionAreParsedAndToggled() throws {
+        let body = """
+        - [ ] 原始正文待办
+
+        ## 原始记录
+
+        > - [ ] 原话里的待办不解析
+        ### 子标题仍属原始记录
+        - [ ] 子标题里的待办也不解析
+
+        ## 后续跟进
+
+        - [ ] 跟进待办事项 📅 2026-12-20
+        """
+
+        let tasks = MemoryTasks.parse(body: body)
+        #expect(tasks.count == 2)
+        #expect(tasks[0].index == 0)
+        #expect(tasks[0].lineIndex == 0)
+        #expect(tasks[0].text == "原始正文待办")
+        #expect(tasks[1].index == 1)
+        #expect(tasks[1].lineIndex == 10)
+        #expect(tasks[1].text == "跟进待办事项")
+        #expect(tasks[1].due == "2026-12-20")
+
+        let toggled = try MemoryTasks.toggling(
+            body: body,
+            taskIndex: 1,
+            expectedText: "跟进待办事项",
+            done: true,
+            today: "2026-12-16"
+        )
+        #expect(toggled.contains("- [x] 跟进待办事项 📅 2026-12-20 ✅ 2026-12-16"))
+        #expect(toggled.contains("> - [ ] 原话里的待办不解析"))
+    }
 }

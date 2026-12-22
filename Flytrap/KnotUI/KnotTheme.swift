@@ -236,6 +236,10 @@ private struct KnotSolidGlassFallbackKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct KnotCommitPendingInputKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
 extension EnvironmentValues {
     var knotTheme: KnotTheme {
         get { self[KnotThemeEnvironmentKey.self] }
@@ -246,6 +250,12 @@ extension EnvironmentValues {
     var knotSolidGlassFallback: Bool {
         get { self[KnotSolidGlassFallbackKey.self] }
         set { self[KnotSolidGlassFallbackKey.self] = newValue }
+    }
+
+    /// Commits uncommitted IME marked text before button-triggered submit/save actions.
+    var knotCommitPendingInput: () -> Void {
+        get { self[KnotCommitPendingInputKey.self] }
+        set { self[KnotCommitPendingInputKey.self] = newValue }
     }
 }
 

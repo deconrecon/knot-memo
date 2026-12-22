@@ -1194,4 +1194,339 @@ struct MemoryImportanceTests {
         #expect(readLowText.contains("importance: low"))
         #expect(readLowText.contains("expires: 2026-12-29"))
     }
+
+    @Test("Archive and restore move parenthesized image (1).png together with its memory")
+    func archiveAndRestoreParenthesizedAttachment() throws {
+        let root = try makeTempDir("knot-archive-parens")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceDir = try makeTempDir("knot-archive-parens-src")
+        defer { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let imageFile = sourceDir.appendingPathComponent("image (1).png")
+        let imageData = Data([0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB])
+        try imageData.write(to: imageFile)
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let store = MemoryStore(rootDirectory: root, now: { makeDate() }, timeZone: utcPlus8, randomHex: { "e001" })
+        let ref = try store.importAttachment(from: imageFile)
+        #expect(ref.relativePath == "assets/2026-12/image (1).png")
+
+        let saved = try store.saveAndRebuildIndex(
+            draft: MemoryDraft(
+                title: "含括号图片记录",
+                category: "生活",
+                body: "附带重复下载的图片。",
+                rawInput: "测试",
+                attachments: [ref],
+                importance: .low
+            ),
+            taxonomy: taxonomy
+        ).saved
+
+        let archived = try store.archiveMemoriesAndRebuildIndex(
+            relativePaths: [saved.relativePath],
+            taxonomy: taxonomy,
+            now: makeDate(year: 2027, month: 1, day: 20)
+        )
+        #expect(archived.failures.isEmpty)
+        #expect(archived.items.count == 1)
+        #expect(archived.attachments.count == 1)
+        #expect(archived.attachments[0].from == "assets/2026-12/image (1).png")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(ref.relativePath).path))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(archived.attachments[0].to).path))
+
+        let restored = try store.restoreArchivedRun(archived, taxonomy: taxonomy)
+        #expect(restored.failures.isEmpty)
+        #expect(restored.items.count == 1)
+        #expect(restored.attachments.count == 1)
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(ref.relativePath).path))
+        #expect(try Data(contentsOf: root.appendingPathComponent(ref.relativePath)) == imageData)
+    }
+
+    @Test("Archive succeeds when attachment move fails and backs up corrupt cleanup-log.json instead of overwriting")
+    func archiveToleratesAttachmentFailureAndBacksUpCorruptLog() throws {
+        let root = try makeTempDir("knot-archive-resilience")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceDir = try makeTempDir("knot-archive-resilience-src")
+        defer { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let imgFile = sourceDir.appendingPathComponent("pic.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imgFile)
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let store = MemoryStore(rootDirectory: root, now: { makeDate() }, timeZone: utcPlus8, randomHex: { "e002" })
+        let ref = try store.importAttachment(from: imgFile)
+
+        let saved = try store.saveAndRebuildIndex(
+            draft: MemoryDraft(
+                title: "归档韧性测试",
+                category: "生活",
+                body: "带附件的临时笔记",
+                rawInput: "测试",
+                attachments: [ref],
+                importance: .low
+            ),
+            taxonomy: taxonomy
+        ).saved
+
+        // Block creating .knot/archive/assets/2026-12/ by placing a regular file at .knot/archive/assets
+        let archiveAssetsBlocker = root.appendingPathComponent(".knot/archive/assets", isDirectory: false)
+        try FileManager.default.createDirectory(
+            at: archiveAssetsBlocker.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("blocker".utf8).write(to: archiveAssetsBlocker)
+
+        // Write a corrupt cleanup-log.json to verify it is backed up rather than silently discarded
+        let corruptLogContent = "{corrupt json"
+        try corruptLogContent.write(to: store.cleanupLogFileURL, atomically: true, encoding: .utf8)
+
+        let archiveTime = makeDate(year: 2027, month: 1, day: 20, hour: 12, minute: 34, second: 56)
+        let result = try store.archiveMemoriesAndRebuildIndex(
+            relativePaths: [saved.relativePath],
+            taxonomy: taxonomy,
+            now: archiveTime
+        )
+
+        #expect(result.items.count == 1)
+        #expect(result.items[0].originalPath == saved.relativePath)
+        #expect(result.failures.contains(where: { $0.originalPath == ref.relativePath }))
+        #expect(result.logError == nil)
+
+        // Corrupt log backed up to cleanup-log.corrupt-*.json, and new log is valid JSON
+        let metaContents = try FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent(".knot", isDirectory: true),
+            includingPropertiesForKeys: nil
+        )
+        let corruptBackups = metaContents.filter { $0.lastPathComponent.hasPrefix("cleanup-log.corrupt-") }
+        #expect(corruptBackups.count == 1)
+        #expect(try String(contentsOf: corruptBackups[0], encoding: .utf8) == corruptLogContent)
+
+        let newLog = try store.loadCleanupLog()
+        #expect(newLog.count == 1)
+        #expect(newLog[0].items == result.items)
+    }
+
+    @Test("Cleanup plan protects transitive references, rich link formats, frontmatter refs, post-raw-record tasks, and enforces short-title boundaries")
+    func cleanupPlanTransitiveRichRefsAndBoundaries() throws {
+        let today = "2027-01-20"
+
+        // 1. Open task in user-appended section after ## 原始记录 protects expired note A
+        let protectedA = StoredMemoryEntry(
+            relativePath: "生活/受保护A.md",
+            categoryFolder: "生活",
+            note: makeNote(
+                title: "受保护A",
+                body: """
+                正文
+
+                ## 原始记录
+
+                > 原话
+
+                ## 跟进
+
+                - [ ] 待办事项
+                参考 [[被链式引用B]]
+                """,
+                importance: .low,
+                expires: "2027-01-01"
+            )
+        )
+
+        // 2. Expired note B referenced only by protected A -> must ALSO be protected transitively
+        let chainedB = StoredMemoryEntry(
+            relativePath: "生活/被链式引用B.md",
+            categoryFolder: "生活",
+            note: makeNote(title: "被链式引用B", body: "无待办", importance: .low, expires: "2027-01-01")
+        )
+
+        // 3. Rich link formats & frontmatter references
+        let headingRef = StoredMemoryEntry(
+            relativePath: "研发/章节目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "章节目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let blockRef = StoredMemoryEntry(
+            relativePath: "研发/块目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "块目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let folderRef = StoredMemoryEntry(
+            relativePath: "研发/目录目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "目录目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let aliasFolderRef = StoredMemoryEntry(
+            relativePath: "研发/别名目录目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "别名目录目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let mdExtRef = StoredMemoryEntry(
+            relativePath: "研发/带后缀目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "带后缀目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let percentRef = StoredMemoryEntry(
+            relativePath: "研发/中文链接目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "中文链接目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+        let frontMatterRef = StoredMemoryEntry(
+            relativePath: "研发/文件头引用目标.md",
+            categoryFolder: "研发",
+            note: makeNote(title: "文件头引用目标", body: "无", importance: .low, expires: "2027-01-01")
+        )
+
+        // 4. Short title boundary: "会议" must NOT be protected by "周会议.md"
+        let shortTitleNote = StoredMemoryEntry(
+            relativePath: "工作/会议.md",
+            categoryFolder: "工作",
+            note: makeNote(title: "会议", body: "旧琐事", importance: .low, expires: "2027-01-01")
+        )
+
+        let encodedChinesePath = "研发/中文链接目标.md".addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!
+        let liveHub = StoredMemoryEntry(
+            relativePath: "工作/总览.md",
+            categoryFolder: "工作",
+            note: makeNote(
+                title: "总览",
+                body: """
+                [[章节目标#小节]]
+                [[块目标^abc123]]
+                [[研发/目录目标]]
+                [[研发/别名目录目标|别名]]
+                [[带后缀目标.md]]
+                [中文](../\(encodedChinesePath))
+                另见 周会议.md
+                """,
+                importance: .normal
+            ),
+            frontMatterText: """
+            title: 总览
+            related:
+              - "[[文件头引用目标]]"
+            """
+        )
+
+        let plan = TemporaryMemoryCleanup.plan(
+            entries: [
+                protectedA,
+                chainedB,
+                headingRef,
+                blockRef,
+                folderRef,
+                aliasFolderRef,
+                mdExtRef,
+                percentRef,
+                frontMatterRef,
+                shortTitleNote,
+                liveHub,
+            ],
+            today: today
+        )
+
+        // Only shortTitleNote ("会议.md") should be due; all others are protected
+        #expect(plan.due.map(\.relativePath) == [shortTitleNote.relativePath])
+        let reasons = Dictionary(uniqueKeysWithValues: plan.protected.map { ($0.entry.relativePath, $0.reason) })
+        #expect(reasons[protectedA.relativePath] == .openTasks)
+        #expect(reasons[chainedB.relativePath] == .referenced)
+        #expect(reasons[headingRef.relativePath] == .referenced)
+        #expect(reasons[blockRef.relativePath] == .referenced)
+        #expect(reasons[folderRef.relativePath] == .referenced)
+        #expect(reasons[aliasFolderRef.relativePath] == .referenced)
+        #expect(reasons[mdExtRef.relativePath] == .referenced)
+        #expect(reasons[percentRef.relativePath] == .referenced)
+        #expect(reasons[frontMatterRef.relativePath] == .referenced)
+    }
+
+    @Test("Restoring an archive rewrites note links when an attachment collides and computes remaining(after:)")
+    func restoreRewritesRenamedAttachmentLinksAndComputesRemaining() throws {
+        let root = try makeTempDir("knot-restore-rename")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceDir = try makeTempDir("knot-restore-rename-src")
+        defer { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let shotFile = sourceDir.appendingPathComponent("截图.png")
+        let originalImgData = Data([0x89, 0x50, 0x4E, 0x47, 0x11])
+        try originalImgData.write(to: shotFile)
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let store = MemoryStore(rootDirectory: root, now: { makeDate() }, timeZone: utcPlus8, randomHex: { "f001" })
+        let ref = try store.importAttachment(from: shotFile)
+
+        let saved = try store.saveAndRebuildIndex(
+            draft: MemoryDraft(
+                title: "截图笔记",
+                category: "生活",
+                body: "见下方截图。",
+                rawInput: "测试",
+                attachments: [ref],
+                importance: .high
+            ),
+            taxonomy: taxonomy
+        ).saved
+
+        // Manual archive moves both note and attachment
+        let archived = try store.archiveMemoriesAndRebuildIndex(
+            relativePaths: [saved.relativePath],
+            taxonomy: taxonomy,
+            now: makeDate(year: 2027, month: 1, day: 10),
+            reason: .manual
+        )
+        #expect(archived.items.count == 1)
+        #expect(archived.attachments.count == 1)
+
+        // Occupy original attachment path with a different file before restoring
+        let occupyingData = Data([0x00, 0x01, 0x02])
+        try occupyingData.write(to: root.appendingPathComponent(ref.relativePath))
+
+        let restored = try store.restoreArchivedRun(archived, taxonomy: taxonomy)
+        #expect(restored.failures.isEmpty)
+        #expect(restored.attachments.count == 1)
+        #expect(restored.attachments[0].to == "assets/2026-12/截图 (2).png")
+        #expect(try Data(contentsOf: root.appendingPathComponent(ref.relativePath)) == occupyingData)
+        #expect(try Data(contentsOf: root.appendingPathComponent("assets/2026-12/截图 (2).png")) == originalImgData)
+
+        let restoredMarkdown = try String(contentsOf: saved.fileURL, encoding: .utf8)
+        #expect(restoredMarkdown.contains("../assets/2026-12/截图%20%282%29.png"))
+        #expect(!restoredMarkdown.contains("../assets/2026-12/截图.png"))
+
+        // remaining(after:) returns nil when everything succeeded
+        #expect(archived.remaining(after: restored) == nil)
+
+        // remaining(after:) filters out restored & missing items, keeping failed-but-present items
+        let run = ArchiveRunResult(
+            timestamp: makeDate(),
+            items: [
+                ArchivedMemoryItem(originalPath: "工作/成功.md", archivedPath: ".knot/archive/工作/成功.md", title: "成功"),
+                ArchivedMemoryItem(originalPath: "工作/缺失.md", archivedPath: ".knot/archive/工作/缺失.md", title: "缺失"),
+                ArchivedMemoryItem(originalPath: "工作/权限失败.md", archivedPath: ".knot/archive/工作/权限失败.md", title: "权限失败"),
+            ],
+            attachments: [
+                ArchivedAttachmentMove(from: "assets/2026-12/a.png", to: ".knot/archive/assets/2026-12/a.png"),
+                ArchivedAttachmentMove(from: "assets/2026-12/b.png", to: ".knot/archive/assets/2026-12/b.png"),
+            ],
+            reason: .expired
+        )
+        let partialResult = RestoreResult(
+            items: [
+                RestoredMemoryItem(archivedPath: ".knot/archive/工作/成功.md", restoredPath: "工作/成功.md", title: "成功")
+            ],
+            attachments: [
+                ArchivedAttachmentMove(from: ".knot/archive/assets/2026-12/a.png", to: "assets/2026-12/a.png")
+            ],
+            failures: [
+                RestoreFailureItem(path: ".knot/archive/工作/缺失.md", reason: "not found", isMissing: true),
+                RestoreFailureItem(path: ".knot/archive/工作/权限失败.md", reason: "permission denied", isMissing: false),
+                RestoreFailureItem(path: ".knot/archive/assets/2026-12/b.png", reason: "disk error", isMissing: false),
+            ]
+        )
+        let remaining = try #require(run.remaining(after: partialResult))
+        #expect(remaining.items.map(\.archivedPath) == [".knot/archive/工作/权限失败.md"])
+        #expect(remaining.attachments.map(\.to) == [".knot/archive/assets/2026-12/b.png"])
+    }
 }

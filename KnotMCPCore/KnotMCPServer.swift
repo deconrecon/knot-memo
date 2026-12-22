@@ -3,7 +3,11 @@ import Foundation
 /// Pure JSON-RPC 2.0 / MCP protocol handler separated from stdio transport for testability.
 public final class KnotMCPServer: @unchecked Sendable {
     public static let serverName = "knot"
-    public static let serverVersion = "0.1.0"
+    public static var serverVersion: String {
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "0.0.0-dev" : trimmed
+    }
     public static let supportedProtocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26"]
 
     public static let parseErrorCode: Int64 = -32700

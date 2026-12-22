@@ -450,4 +450,71 @@ struct MemoryStoreTests {
         #expect(saved.relativePath == "生活/2026-12-23 洗牙.md")
         #expect(saved.fileURL.lastPathComponent == "2026-12-23 洗牙.md")
     }
+
+    @Test("Concurrent attachment imports at the same timestamp produce distinct files and failed imports leave no temp files")
+    func lockedAttachmentImportAndTempCleanup() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fixed = fixedDate(day: 15, hour: 14, minute: 23, second: 1)
+        let store = MemoryStore(rootDirectory: root, now: { fixed }, timeZone: utcPlus8)
+
+        let payloadA = Data([0x89, 0x50, 0x4E, 0x47, 0x0A])
+        let payloadB = Data([0x89, 0x50, 0x4E, 0x47, 0x0B])
+
+        async let firstImport = Task.detached {
+            try store.importAttachment(data: payloadA, fileExtension: "png")
+        }.value
+        async let secondImport = Task.detached {
+            try store.importAttachment(data: payloadB, fileExtension: "png")
+        }.value
+
+        let (refA, refB) = try await (firstImport, secondImport)
+        #expect(refA.relativePath != refB.relativePath)
+        #expect(Set([refA.relativePath, refB.relativePath]) == Set([
+            "assets/2026-12/pasted-20261215-142301.png",
+            "assets/2026-12/pasted-20261215-142301-2.png",
+        ]))
+        #expect(try Data(contentsOf: root.appendingPathComponent(refA.relativePath)) == payloadA)
+        #expect(try Data(contentsOf: root.appendingPathComponent(refB.relativePath)) == payloadB)
+
+        // Failed import from missing source URL must not leave any `.knot-tmp-*` files
+        let missingSource = root.appendingPathComponent("does-not-exist.png")
+        #expect(throws: (any Error).self) {
+            _ = try store.importAttachment(from: missingSource)
+        }
+        let monthDir = root.appendingPathComponent("assets/2026-12", isDirectory: true)
+        let files = try FileManager.default.contentsOfDirectory(atPath: monthDir.path)
+        #expect(!files.contains(where: { $0.hasPrefix(".knot-tmp-") }))
+    }
+
+    @Test("loadMemory and UpdateMemoryResult.entry normalize category and fallback title consistently with loadAllMemories")
+    func loadMemoryAndUpdateResultEntryConsistency() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dir = root.appendingPathComponent("生活", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let noteURL = dir.appendingPathComponent("手写清单.md", isDirectory: false)
+        try "- [ ] 买牛奶\n".write(to: noteURL, atomically: true, encoding: .utf8)
+
+        let store = MemoryStore(rootDirectory: root, now: { fixedDate() }, timeZone: utcPlus8)
+        let loadedSingle = try store.loadMemory(relativePath: "生活/手写清单.md")
+        let loadedAll = try store.loadAllMemories()
+        #expect(loadedAll == [loadedSingle])
+        #expect(loadedSingle.categoryFolder == "生活")
+        #expect(loadedSingle.note.category == "生活")
+        #expect(loadedSingle.note.title == "手写清单")
+
+        let toggled = try store.toggleTaskAndRebuildIndex(
+            relativePath: "生活/手写清单.md",
+            taskIndex: 0,
+            expectedText: "买牛奶",
+            done: true,
+            taxonomy: .defaultTaxonomy(for: .zhHans)
+        )
+        #expect(toggled.entry.categoryFolder == "生活")
+        #expect(toggled.entry.note.category == "生活")
+        #expect(toggled.entry.note.title == "手写清单")
+    }
 }

@@ -431,4 +431,193 @@ struct KnotFlowReducerTests {
             Issue.record("Expected saving state")
         }
     }
+
+    @Test("Matching .cancelled and .outputTruncated LLM errors enter fallback preview, and .discard is ignored while .saving")
+    func cancelledFallbackAndIgnoreDiscardWhileSaving() {
+        let policy = makePolicy()
+
+        // 1. Current request receiving .cancelled enters fallback preview with reason "cancelled"
+        var state = KnotFlowState.composing(ComposingContext(rawInput: "测试取消兜底"))
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .submitToAI, policy: policy)
+        guard case .thinking(let t1) = state else {
+            Issue.record("Expected thinking state")
+            return
+        }
+        let (afterCancelErr, cancelEffects) = KnotFlowReducer.reduce(
+            state: state,
+            event: .llmFailed(requestID: t1.requestID, error: .cancelled),
+            policy: policy
+        )
+        #expect(cancelEffects == [.persist])
+        if case .preview(let preview) = afterCancelErr {
+            #expect(preview.isFallback == true)
+            #expect(preview.fallbackReason == "cancelled")
+            #expect(preview.draft.body == "测试取消兜底")
+        } else {
+            Issue.record("Expected fallback preview on matching .cancelled error")
+        }
+
+        // 2. .outputTruncated maps to fallbackReason "output_truncated"
+        let (afterTruncatedErr, _) = KnotFlowReducer.reduce(
+            state: state,
+            event: .llmFailed(requestID: t1.requestID, error: .outputTruncated),
+            policy: policy
+        )
+        if case .preview(let preview) = afterTruncatedErr {
+            #expect(preview.isFallback == true)
+            #expect(preview.fallbackReason == "output_truncated")
+        } else {
+            Issue.record("Expected fallback preview on .outputTruncated error")
+        }
+
+        // 3. .discard while .saving is ignored so attachments are not deleted before save completes
+        let att = AttachmentRef(relativePath: "assets/2026-12/keep.png", originalFilename: "keep.png")
+        let draft = MemoryDraft(
+            title: "保存中的记忆",
+            category: "工作",
+            body: "正文",
+            rawInput: "正文",
+            attachments: [att]
+        )
+        let savingState = KnotFlowState.saving(SavingContext(draft: draft, previousPreview: nil, lastRequestID: 1))
+        let (afterDiscard, discardEffects) = KnotFlowReducer.reduce(
+            state: savingState,
+            event: .discard,
+            policy: policy
+        )
+        #expect(afterDiscard == savingState)
+        #expect(discardEffects.isEmpty)
+    }
+
+    @Test("setAttachments replaces attachment list with persist-only effect across active states and is ignored while saving")
+    func setAttachmentsAcrossStates() {
+        let policy = makePolicy()
+        let oldRef = AttachmentRef(relativePath: "assets/2026-12/old.png", originalFilename: "photo.png")
+        let newRef1 = AttachmentRef(relativePath: "assets/2026-12/photo-2.png", originalFilename: "photo.png")
+        let newRef2 = AttachmentRef(relativePath: "assets/2026-12/doc.pdf", originalFilename: "doc.pdf")
+        let replacement = [newRef1, newRef2]
+
+        // 1. composing
+        let composing = KnotFlowState.composing(ComposingContext(rawInput: "草稿", attachments: [oldRef]))
+        let (afterComposing, composingEffects) = KnotFlowReducer.reduce(
+            state: composing,
+            event: .setAttachments(replacement),
+            policy: policy
+        )
+        #expect(composingEffects == [.persist])
+        if case .composing(let ctx) = afterComposing {
+            #expect(ctx.attachments == replacement)
+        } else {
+            Issue.record("Expected composing state")
+        }
+
+        // 2. thinking
+        let thinking = KnotFlowState.thinking(ThinkingContext(
+            requestID: 1,
+            round: 1,
+            rawInput: "草稿",
+            attachments: [oldRef]
+        ))
+        let (afterThinking, thinkingEffects) = KnotFlowReducer.reduce(
+            state: thinking,
+            event: .setAttachments(replacement),
+            policy: policy
+        )
+        #expect(thinkingEffects == [.persist])
+        if case .thinking(let ctx) = afterThinking {
+            #expect(ctx.attachments == replacement)
+        } else {
+            Issue.record("Expected thinking state")
+        }
+
+        // 3. grilling
+        let grilling = KnotFlowState.grilling(GrillingContext(
+            round: 1,
+            rawInput: "草稿",
+            attachments: [oldRef],
+            questions: [GrillQuestion(id: "r1-q1", prompt: "补充细节？")],
+            answers: [""],
+            lastRequestID: 1
+        ))
+        let (afterGrilling, grillingEffects) = KnotFlowReducer.reduce(
+            state: grilling,
+            event: .setAttachments(replacement),
+            policy: policy
+        )
+        #expect(grillingEffects == [.persist])
+        if case .grilling(let ctx) = afterGrilling {
+            #expect(ctx.attachments == replacement)
+        } else {
+            Issue.record("Expected grilling state")
+        }
+
+        // 4. preview (updates both ctx.attachments and ctx.draft.attachments; confirmSave carries new attachments)
+        let draft = MemoryDraft(
+            title: "带附件的记忆",
+            category: "工作",
+            body: "正文",
+            rawInput: "草稿",
+            attachments: [oldRef]
+        )
+        let preview = KnotFlowState.preview(PreviewContext(
+            draft: draft,
+            isFallback: false,
+            rawInput: "草稿",
+            attachments: [oldRef],
+            lastRequestID: 1
+        ))
+        let (afterPreview, previewEffects) = KnotFlowReducer.reduce(
+            state: preview,
+            event: .setAttachments(replacement),
+            policy: policy
+        )
+        #expect(previewEffects == [.persist])
+        if case .preview(let ctx) = afterPreview {
+            #expect(ctx.attachments == replacement)
+            #expect(ctx.draft.attachments == replacement)
+        } else {
+            Issue.record("Expected preview state")
+        }
+
+        let (savingAfterConfirm, confirmEffects) = KnotFlowReducer.reduce(
+            state: afterPreview,
+            event: .confirmSave,
+            policy: policy
+        )
+        if case .saving(let savingCtx) = savingAfterConfirm {
+            #expect(savingCtx.draft.attachments == replacement)
+            #expect(confirmEffects.contains(.save(savingCtx.draft)))
+        } else {
+            Issue.record("Expected saving state after confirmSave")
+        }
+
+        // 5. saving (ignored)
+        let (afterSaving, savingEffects) = KnotFlowReducer.reduce(
+            state: savingAfterConfirm,
+            event: .setAttachments([oldRef]),
+            policy: policy
+        )
+        #expect(afterSaving == savingAfterConfirm)
+        #expect(savingEffects.isEmpty)
+    }
+
+    @Test("The model is told the attachment names, so a file without text is not an empty note")
+    func attachmentNamesReachThePrompt() throws {
+        let policy = KnotFlowPolicy(taxonomy: .defaultTaxonomy(for: .zhHans), modelName: "m", language: .zhHans)
+        let ref = AttachmentRef(relativePath: "assets/2026-12/合同-2.pdf", originalFilename: "合同.pdf")
+        let (_, effects) = KnotFlowReducer.reduce(
+            state: .composing(ComposingContext(attachments: [ref])),
+            event: .submitToAI,
+            policy: policy
+        )
+        let request = try #require(effects.lazy.compactMap { effect -> KnotLLMRequest? in
+            if case .callLLM(let request) = effect { return request }
+            return nil
+        }.first)
+        let prompt = PromptBuilder.buildUserPrompt(context: request.makePromptContext(taxonomy: policy.taxonomy))
+        #expect(prompt.contains("<attachments>") && prompt.contains("- 合同.pdf\n"))
+
+        let plain = KnotLLMRequest(requestID: 1, round: 1, rawInput: "只有文字")
+        #expect(!PromptBuilder.buildUserPrompt(context: plain.makePromptContext(taxonomy: policy.taxonomy)).contains("<attachments>"))
+    }
 }

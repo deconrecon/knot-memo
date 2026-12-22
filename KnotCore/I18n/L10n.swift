@@ -194,7 +194,7 @@ public enum L10n: String, CaseIterable, Sendable {
     case settingsCategoryDelete = "删除"
     case settingsCategoryInboxTag = "默认收件箱"
     case settingsCategoryCount = "已设 %d / %d 个类目"
-    case settingsCategoryInvalidName = "类目名称不合法（不能包含路径符号或以点开头）"
+    case settingsCategoryInvalidName = "类目名称不合法（不能包含路径符号、以点开头，或叫 assets）"
     case settingsCategoryDuplicate = "已存在同名类目"
     case settingsBaseURLPlaceholder = "例如：http://127.0.0.1:8080/v1"
     case settingsModelNamePlaceholder = "例如：qwen-model"
@@ -415,6 +415,19 @@ public enum L10n: String, CaseIterable, Sendable {
     case cleanupManualArchivedOne = "已归档「%@」"
     case cleanupManualArchivedCount = "已归档 %d 条记忆"
 
+    // Review fixes (C15/C16)
+    case errorLibraryMissing = "找不到记忆库文件夹，可能被移动或改名了，请在设置里重新选择"
+    case errorModelOutputTruncated = "内容太长，模型的输出被截断了"
+    case errorFolderAttachmentUnsupported = "不能添加文件夹，请先压缩，或逐个添加文件"
+    case statusAttachmentsCopying = "附件还在复制，完成后自动继续"
+    case errorSuggestedCategoryFailed = "没能新建类目“%@”：%@"
+    case errorTaxonomyUnreadable = "类目表读取失败，为避免覆盖原有类目，这次没有保存"
+    case settingsKeychainSaveFailed = "密钥没能存进钥匙串，重启后需要重新填写"
+    case quitUnsavedTitle = "“找”里有没保存的修改"
+    case quitUnsavedMessage = "现在退出，这些修改会丢失。"
+    case quitUnsavedReview = "返回查看"
+    case quitUnsavedDiscard = "放弃并退出"
+
     /// English translation for every case. Switch is exhaustive so missing translations fail compilation.
     public var englishText: String {
         switch self {
@@ -553,7 +566,7 @@ public enum L10n: String, CaseIterable, Sendable {
         case .settingsCategoryDelete: return "Delete"
         case .settingsCategoryInboxTag: return "Default Inbox"
         case .settingsCategoryCount: return "%d / %d categories"
-        case .settingsCategoryInvalidName: return "Invalid category name (cannot contain path characters or start with a dot)"
+        case .settingsCategoryInvalidName: return "Invalid category name (no path symbols, no leading dot, and not \"assets\")"
         case .settingsCategoryDuplicate: return "Category already exists"
         case .settingsBaseURLPlaceholder: return "e.g. http://127.0.0.1:8080/v1"
         case .settingsModelNamePlaceholder: return "e.g. qwen-model"
@@ -763,6 +776,18 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findArchiveFailed: return "Archive failed: %@"
         case .cleanupManualArchivedOne: return "Archived “%@”"
         case .cleanupManualArchivedCount: return "Archived %d memories"
+
+        case .errorLibraryMissing: return "The memory folder can't be found. It may have been moved or renamed; choose it again in Settings"
+        case .errorModelOutputTruncated: return "The model's output was cut off because the text is too long"
+        case .errorFolderAttachmentUnsupported: return "Folders can't be attached. Compress the folder or add its files one by one"
+        case .statusAttachmentsCopying: return "Still copying attachments. Knot will continue when they're done"
+        case .errorSuggestedCategoryFailed: return "Couldn't create the category “%@”: %@"
+        case .errorTaxonomyUnreadable: return "The category list couldn't be read, so nothing was saved to avoid overwriting it"
+        case .settingsKeychainSaveFailed: return "The key couldn't be saved to Keychain; you'll need to enter it again after restarting"
+        case .quitUnsavedTitle: return "You have unsaved changes in Find"
+        case .quitUnsavedMessage: return "They will be lost if you quit now."
+        case .quitUnsavedReview: return "Go Back"
+        case .quitUnsavedDiscard: return "Discard and Quit"
         }
     }
 

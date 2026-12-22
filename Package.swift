@@ -14,7 +14,7 @@ let appTargetSwiftSettings: [SwiftSetting] = [
     .unsafeFlags(["-strict-concurrency=minimal"])
 ]
 
-// KNOT-HOOK: add KnotCore, KnotMCPCore, knot-mcp, KnotCoreTests and guard XCTest-based FlytrapTests behind KNOT_WITH_XCTEST=1
+// KNOT-HOOK: add KnotCore, KnotMCPCore, knot-mcp, KnotCoreTests, KnotAppTests and guard XCTest-based FlytrapTests behind KNOT_WITH_XCTEST=1
 var packageTargets: [Target] = [
     .target(
         name: "KnotCore",
@@ -50,6 +50,11 @@ var packageTargets: [Target] = [
         name: "KnotCoreTests",
         dependencies: ["KnotCore", "KnotMCPCore"], // KNOT-HOOK
         path: "KnotCoreTests" // KNOT-HOOK: no unsafeFlags here; with them swift-testing macros fail to load on a clean build (scripts/test.sh also passes the plugin path)
+    ),
+    .testTarget(
+        name: "KnotAppTests",
+        dependencies: ["Flytrap", "KnotCore"], // KNOT-HOOK: controllers and text view of the app itself
+        path: "KnotAppTests"
     )
 ]
 

@@ -39,6 +39,10 @@ struct KnotSettingsView: View {
 
     @State private var baseURLText: String = ""
     @State private var apiKeyInput: String = ""
+    @State private var apiKeySaveTask: Task<Void, Never>?
+    @State private var apiKeySaveFailed: Bool = false
+    @State private var isAPIKeyDirty: Bool = false
+    @State private var suppressNextAPIKeyChange: Bool = false
 
     // Library / Categories
     @State private var isAddingCategory: Bool = false
@@ -55,8 +59,10 @@ struct KnotSettingsView: View {
     @State private var hasAutoFetchedModels: Bool = false
     @State private var fetchModelsTask: Task<Void, Never>?
     @State private var connectionState: ConnectionTestState = .idle
+    @State private var connectionTestTask: Task<Void, Never>?
 
     // Advanced / Index & MCP
+    @State private var isRebuildingIndex: Bool = false
     @State private var indexStatusMessage: String?
     @State private var indexStatusIsError: Bool = false
     @State private var mcpCopied: Bool = false
@@ -175,20 +181,41 @@ struct KnotSettingsView: View {
             syncInitialState()
         }
         .onDisappear {
+            flushPendingAPIKeySave()
             fetchModelsTask?.cancel()
             fetchModelsTask = nil
+            connectionTestTask?.cancel()
+            connectionTestTask = nil
             pendingDeleteResetTask?.cancel()
             pendingDeleteResetTask = nil
             mcpCopyResetTask?.cancel()
             mcpCopyResetTask = nil
         }
         .onChange(of: settings.config.baseURL) { _, newValue in
+            guard debugPreview == nil else { return }
+            fetchModelsTask?.cancel()
+            fetchModelsTask = nil
+            connectionTestTask?.cancel()
+            connectionTestTask = nil
             if baseURLText != newValue {
                 baseURLText = newValue
+                if modelListState != .idle { modelListState = .idle }
+                if connectionState != .idle { connectionState = .idle }
             }
         }
-        .onChange(of: windowState.selectedTab) { _, newTab in
+        .onChange(of: settings.config.modelName) { _, _ in
             guard debugPreview == nil else { return }
+            connectionTestTask?.cancel()
+            connectionTestTask = nil
+            if connectionState != .idle {
+                connectionState = .idle
+            }
+        }
+        .onChange(of: windowState.selectedTab) { oldTab, newTab in
+            guard debugPreview == nil else { return }
+            if oldTab == .ai && newTab != .ai {
+                flushPendingAPIKeySave()
+            }
             UserDefaults.standard.set(newTab.rawValue, forKey: KnotSettingsTab.lastTabDefaultsKey)
             cancelPendingDeleteConfirmation()
             if newTab != .library {
@@ -367,7 +394,14 @@ struct KnotSettingsView: View {
                                 .lineLimit(1)
                         }
 
-                        KnotSettingsRowSubtitle(text: settings.t(.settingsStorageLocationHint))
+                        if debugPreview == nil && settings.isLibraryMissing {
+                            KnotSettingsRowSubtitle(
+                                text: settings.t(.errorLibraryMissing),
+                                isAccent: true
+                            )
+                        } else {
+                            KnotSettingsRowSubtitle(text: settings.t(.settingsStorageLocationHint))
+                        }
                     }
                 },
                 control: {
@@ -562,6 +596,10 @@ struct KnotSettingsView: View {
                 .onChange(of: baseURLText) { _, newValue in
                     guard debugPreview == nil else { return }
                     if settings.config.baseURL != newValue {
+                        fetchModelsTask?.cancel()
+                        fetchModelsTask = nil
+                        connectionTestTask?.cancel()
+                        connectionTestTask = nil
                         settings.updateBaseURL(newValue)
                         connectionState = .idle
                         modelListState = .idle
@@ -571,31 +609,54 @@ struct KnotSettingsView: View {
 
             KnotSettingsRow(
                 title: settings.t(.settingsSecretKey),
-                showDivider: true
-            ) {
-                KnotSettingsSecureField(
-                    placeholder: settings.t(.settingsSecretKeyPlaceholder),
-                    accessibilityLabel: settings.t(.settingsSecretKey),
-                    text: $apiKeyInput
-                )
-                .frame(width: 280)
-                .onChange(of: apiKeyInput) { _, newValue in
-                    guard debugPreview == nil else { return }
-                    settings.saveAPIKey(newValue)
-                }
-
-                if !apiKeyInput.isEmpty {
-                    Button(action: {
-                        apiKeyInput = ""
-                        settings.clearAPIKey()
-                    }) {
-                        Text(settings.t(.settingsClearShort))
-                            .font(.system(size: 12))
-                            .foregroundColor(theme.text2)
+                showDivider: true,
+                subtitle: {
+                    if apiKeySaveFailed {
+                        KnotSettingsRowSubtitle(
+                            text: settings.t(.settingsKeychainSaveFailed),
+                            isAccent: true
+                        )
                     }
-                    .buttonStyle(.plain)
+                },
+                control: {
+                    KnotSettingsSecureField(
+                        placeholder: settings.t(.settingsSecretKeyPlaceholder),
+                        accessibilityLabel: settings.t(.settingsSecretKey),
+                        text: $apiKeyInput,
+                        onFocusChange: { focused in
+                            if !focused {
+                                flushPendingAPIKeySave()
+                            }
+                        }
+                    )
+                    .frame(width: 280)
+                    .onChange(of: apiKeyInput) { _, newValue in
+                        guard debugPreview == nil else { return }
+                        if suppressNextAPIKeyChange {
+                            suppressNextAPIKeyChange = false
+                            return
+                        }
+                        guard newValue != settings.apiKey else {
+                            apiKeySaveTask?.cancel()
+                            apiKeySaveTask = nil
+                            isAPIKeyDirty = false
+                            return
+                        }
+                        scheduleAPIKeySave()
+                    }
+
+                    if !apiKeyInput.isEmpty {
+                        Button(action: {
+                            clearAPIKeyAction()
+                        }) {
+                            Text(settings.t(.settingsClearShort))
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.text2)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-            }
+            )
 
             KnotSettingsRow(
                 title: settings.t(.settingsSectionModel),
@@ -761,7 +822,7 @@ struct KnotSettingsView: View {
                 control: {
                     KnotSettingsButton(
                         title: settings.t(.settingsRebuildAction),
-                        disabled: !settings.config.isRootDirectoryConfigured
+                        disabled: !settings.config.isRootDirectoryConfigured || isRebuildingIndex
                     ) {
                         performRebuildIndex()
                     }
@@ -1066,14 +1127,67 @@ struct KnotSettingsView: View {
         NSWorkspace.shared.open(archiveURL)
     }
 
+    private func scheduleAPIKeySave() {
+        apiKeySaveTask?.cancel()
+        isAPIKeyDirty = true
+        apiKeySaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            commitAPIKeyNow()
+        }
+    }
+
+    private func flushPendingAPIKeySave() {
+        guard debugPreview == nil else { return }
+        guard apiKeySaveTask != nil || isAPIKeyDirty else { return }
+        apiKeySaveTask?.cancel()
+        apiKeySaveTask = nil
+        commitAPIKeyNow()
+    }
+
+    private func commitAPIKeyNow() {
+        apiKeySaveTask = nil
+        isAPIKeyDirty = false
+        do {
+            try settings.saveAPIKey(apiKeyInput)
+            apiKeySaveFailed = false
+        } catch {
+            apiKeySaveFailed = true
+        }
+    }
+
+    private func clearAPIKeyAction() {
+        apiKeySaveTask?.cancel()
+        apiKeySaveTask = nil
+        isAPIKeyDirty = false
+        if !apiKeyInput.isEmpty {
+            suppressNextAPIKeyChange = true
+            apiKeyInput = ""
+        }
+        do {
+            try settings.clearAPIKey()
+            apiKeySaveFailed = false
+        } catch {
+            apiKeySaveFailed = true
+        }
+    }
+
     private func performRebuildIndex() {
-        switch controller.rebuildIndex() {
-        case .success(let count):
-            indexStatusIsError = false
-            indexStatusMessage = settings.tf(.settingsIndexRebuilt, count)
-        case .failure(let error):
-            indexStatusIsError = true
-            indexStatusMessage = settings.tf(.settingsIndexRebuildFailed, error.localizedDescription)
+        guard !isRebuildingIndex else { return }
+        isRebuildingIndex = true
+        indexStatusMessage = nil
+        indexStatusIsError = false
+        Task { @MainActor in
+            let result = await controller.rebuildIndex()
+            isRebuildingIndex = false
+            switch result {
+            case .success(let count):
+                indexStatusIsError = false
+                indexStatusMessage = settings.tf(.settingsIndexRebuilt, count)
+            case .failure(let error):
+                indexStatusIsError = true
+                indexStatusMessage = settings.tf(.settingsIndexRebuildFailed, error.localizedDescription)
+            }
         }
     }
 
@@ -1172,11 +1286,14 @@ struct KnotSettingsView: View {
             return settings.t(.settingsCategoryInboxTag)
         case .categoryNotFound(let name):
             return name
+        case .unreadable:
+            return settings.t(.errorTaxonomyUnreadable)
         }
     }
 
     private func fetchModels() {
         guard debugPreview == nil else { return }
+        flushPendingAPIKeySave()
         let configSnapshot = settings.config
         let trimmedBaseURL = configSnapshot.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBaseURL.isEmpty else {
@@ -1223,73 +1340,51 @@ struct KnotSettingsView: View {
 
     private func runConnectionTest() {
         guard debugPreview == nil else { return }
-        guard let endpointURL = settings.config.chatCompletionsURL else {
+        flushPendingAPIKeySave()
+        let configSnapshot = settings.config
+        guard configSnapshot.chatCompletionsURL != nil else {
             connectionState = .failed(settings.t(.errorMissingBaseURL))
             return
         }
-        let model = settings.config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = configSnapshot.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
             connectionState = .failed(settings.t(.errorMissingModelName))
             return
         }
 
-        let apiKey = settings.apiKey
-        let thinkingMode = settings.config.thinkingMode
-        let timeout = TimeInterval(min(settings.config.clampedTimeoutSeconds, 30))
+        let apiKeySnapshot = settings.apiKey
+        let timeoutSeconds = min(configSnapshot.clampedTimeoutSeconds, 30)
+        connectionTestTask?.cancel()
         connectionState = .testing
 
-        Task {
+        connectionTestTask = Task {
             let start = Date()
-            var payload: [String: Any] = [
-                "model": model,
-                "messages": [["role": "user", "content": "hi"]],
-                "temperature": 0,
-                "max_tokens": 16,
-            ]
-            for (key, value) in OpenAICompatibleClient.thinkingParameters(for: thinkingMode) {
-                payload[key] = value
-            }
-
-            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-                await MainActor.run {
-                    connectionState = .failed(settings.t(.errorInvalidModelResponse))
-                }
-                return
-            }
-
-            var headers: [String: String] = [
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            ]
-            if !apiKey.isEmpty {
-                headers["Authorization"] = "Bearer \(apiKey)"
-            }
-
-            let request = LLMHTTPRequest(
-                url: endpointURL,
-                method: "POST",
-                headers: headers,
-                body: bodyData,
-                timeoutInterval: timeout
-            )
-            let transport = URLSessionTransport()
-
+            let client = OpenAICompatibleClient()
             do {
-                let response = try await transport.send(request)
+                try await client.testConnection(
+                    config: configSnapshot,
+                    apiKey: apiKeySnapshot.isEmpty ? nil : apiKeySnapshot,
+                    timeoutSeconds: timeoutSeconds
+                )
+                guard !Task.isCancelled else { return }
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(start))
                 await MainActor.run {
-                    if (200...299).contains(response.statusCode) {
-                        connectionState = .success(elapsed)
-                    } else {
-                        connectionState = .failed(settings.tf(.errorHTTPStatus, response.statusCode))
-                    }
+                    guard !Task.isCancelled else { return }
+                    connectionState = .success(elapsed)
                 }
+            } catch is CancellationError {
+                return
             } catch let llmError as LLMError {
+                if case .cancelled = llmError { return }
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     connectionState = .failed(describeLLMError(llmError))
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     connectionState = .failed(error.localizedDescription)
                 }
             }
@@ -1310,6 +1405,8 @@ struct KnotSettingsView: View {
             return settings.t(.errorModelUnavailable)
         case .emptyResponse, .invalidJSON:
             return settings.t(.errorInvalidModelResponse)
+        case .outputTruncated:
+            return settings.t(.errorModelOutputTruncated)
         case .emptyModelList:
             return settings.t(.errorEmptyModelList)
         case .cancelled:
@@ -1440,6 +1537,9 @@ private struct KnotCategoryEditableRow: View {
             if !isDescriptionFocused && draftDescription != newValue {
                 draftDescription = newValue
             }
+        }
+        .onDisappear {
+            commitIfChanged()
         }
     }
 

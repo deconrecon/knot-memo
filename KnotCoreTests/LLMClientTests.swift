@@ -452,4 +452,203 @@ struct LLMClientTests {
             Issue.record("Expected draft for rich input with forceDraft=true")
         }
     }
+
+    private func makeChatCompletionData(content: String, finishReason: String) throws -> Data {
+        let obj: [String: Any] = [
+            "choices": [
+                [
+                    "finish_reason": finishReason,
+                    "message": ["role": "assistant", "content": content],
+                ]
+            ]
+        ]
+        return try JSONSerialization.data(withJSONObject: obj)
+    }
+
+    @Test("Scales max_tokens for long inputs and thinking mode, and retries once with doubled max_tokens on finish_reason=length")
+    func maxTokensScalingAndOutputTruncatedRetry() async throws {
+        let validDraft = try makeChatCompletionData(
+            content: #"{"action":"draft","title":"长文整理","category":"研发","tags":[],"summary":"摘要","body":"完整正文"}"#,
+            finishReason: "stop"
+        )
+
+        // 1. Long input scales max_tokens upward (1500 chars -> 1500*2+600 = 3600; thinking != .off adds 2000 -> 5600)
+        let longInput = String(repeating: "测", count: 1500)
+        let longContext = PromptContext(
+            rawInput: longInput,
+            taxonomy: .defaultTaxonomy(for: .zhHans),
+            currentDate: fixedDate(),
+            timeZone: utcPlus8
+        )
+
+        let scaleTransportOff = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft))
+        ])
+        let scaleClientOff = OpenAICompatibleClient(transport: scaleTransportOff)
+        let offConfig = KnotConfig(baseURL: "http://127.0.0.1:8080/v1", modelName: "example-model", thinkingMode: .off)
+        _ = try await scaleClientOff.complete(context: longContext, config: offConfig)
+        let offReq = try #require(scaleTransportOff.recordedRequests.first)
+        let offBody = try #require(try JSONSerialization.jsonObject(with: offReq.body) as? [String: Any])
+        #expect(offBody["max_tokens"] as? Int == 3600)
+
+        let scaleTransportHigh = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft))
+        ])
+        let scaleClientHigh = OpenAICompatibleClient(transport: scaleTransportHigh)
+        let highConfig = KnotConfig(baseURL: "http://127.0.0.1:8080/v1", modelName: "example-model", thinkingMode: .high)
+        _ = try await scaleClientHigh.complete(context: longContext, config: highConfig)
+        let highReq = try #require(scaleTransportHigh.recordedRequests.first)
+        let highBody = try #require(try JSONSerialization.jsonObject(with: highReq.body) as? [String: Any])
+        #expect(highBody["max_tokens"] as? Int == 5600)
+
+        // 2. finish_reason == "length" with unparseable truncated JSON retries once with doubled max_tokens
+        //    and does NOT include the truncated output in retry messages
+        let truncatedText = #"{"action":"draft","title":"被截断","body":"说到一半就"#
+        let truncatedBody = try makeChatCompletionData(content: truncatedText, finishReason: "length")
+        let retryTransport = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: truncatedBody)),
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft)),
+        ])
+        let retryClient = OpenAICompatibleClient(transport: retryTransport)
+        let shortContext = PromptContext(
+            rawInput: "短输入",
+            taxonomy: .defaultTaxonomy(for: .zhHans),
+            currentDate: fixedDate(),
+            timeZone: utcPlus8
+        )
+
+        let recovered = try await retryClient.complete(context: shortContext, config: offConfig)
+        #expect(retryTransport.recordedRequests.count == 2)
+        if case .draft(let payload) = recovered {
+            #expect(payload.title == "长文整理")
+        } else {
+            Issue.record("Expected draft after truncation retry")
+        }
+
+        let firstReqBody = try #require(try JSONSerialization.jsonObject(with: retryTransport.recordedRequests[0].body) as? [String: Any])
+        let secondReqBody = try #require(try JSONSerialization.jsonObject(with: retryTransport.recordedRequests[1].body) as? [String: Any])
+        #expect(firstReqBody["max_tokens"] as? Int == 1500)
+        #expect(secondReqBody["max_tokens"] as? Int == 3000)
+
+        let secondMessages = try #require(secondReqBody["messages"] as? [[String: Any]])
+        #expect(secondMessages.count == 2)
+        #expect(!secondMessages.contains(where: { ($0["role"] as? String) == "assistant" }))
+        let secondReqText = String(data: retryTransport.recordedRequests[1].body, encoding: .utf8) ?? ""
+        #expect(!secondReqText.contains("说到一半就"))
+
+        // 3. Still truncated on retry -> throws LLMError.outputTruncated
+        let doubleTruncatedTransport = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: truncatedBody)),
+            .success(LLMHTTPResponse(statusCode: 200, body: truncatedBody)),
+        ])
+        let doubleTruncatedClient = OpenAICompatibleClient(transport: doubleTruncatedTransport)
+        do {
+            _ = try await doubleTruncatedClient.complete(context: shortContext, config: offConfig)
+            Issue.record("Expected LLMError.outputTruncated")
+        } catch let error as LLMError {
+            #expect(error == .outputTruncated)
+            #expect(doubleTruncatedTransport.recordedRequests.count == 2)
+        }
+    }
+
+    @Test("Retries on HTTP 400/422 by adapting max_completion_tokens, temperature, and thinking params, caches working profile, and supports testConnection")
+    func parameterCompatibilityRetryAndCaching() async throws {
+        let validDraft = try makeChatCompletionData(
+            content: #"{"action":"draft","title":"兼容重试成功","category":"研发","tags":[],"summary":"摘要","body":"正文"}"#,
+            finishReason: "stop"
+        )
+        let config = KnotConfig(
+            baseURL: "https://api.example.com/v1",
+            modelName: "strict-model",
+            thinkingMode: .off
+        )
+        let context = PromptContext(
+            rawInput: "测试严格接口",
+            taxonomy: .defaultTaxonomy(for: .zhHans),
+            currentDate: fixedDate(),
+            timeZone: utcPlus8
+        )
+
+        // 1. All three adjustments in sequence on 400/422, then 200; second call uses cached profile directly
+        let transport = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 400, body: Data("Unsupported parameter: use 'max_completion_tokens' instead of 'max_tokens'".utf8))),
+            .success(LLMHTTPResponse(statusCode: 422, body: Data("Unsupported parameter: 'temperature' is not supported".utf8))),
+            .success(LLMHTTPResponse(statusCode: 400, body: Data("Unknown parameter: 'chat_template_kwargs'".utf8))),
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft)),
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft)),
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft)),
+        ])
+        let client = OpenAICompatibleClient(transport: transport)
+
+        let first = try await client.complete(context: context, config: config, apiKey: "test-key")
+        if case .draft(let payload) = first {
+            #expect(payload.title == "兼容重试成功")
+        } else {
+            Issue.record("Expected draft after compatibility adjustments")
+        }
+        #expect(transport.recordedRequests.count == 4)
+
+        let req2Body = try #require(try JSONSerialization.jsonObject(with: transport.recordedRequests[1].body) as? [String: Any])
+        #expect(req2Body["max_completion_tokens"] != nil)
+        #expect(req2Body["max_tokens"] == nil)
+
+        let req3Body = try #require(try JSONSerialization.jsonObject(with: transport.recordedRequests[2].body) as? [String: Any])
+        #expect(req3Body["max_completion_tokens"] != nil)
+        #expect(req3Body["temperature"] == nil)
+
+        let req4Body = try #require(try JSONSerialization.jsonObject(with: transport.recordedRequests[3].body) as? [String: Any])
+        #expect(req4Body["max_completion_tokens"] != nil)
+        #expect(req4Body["temperature"] == nil)
+        #expect(req4Body["chat_template_kwargs"] == nil)
+
+        // Second call immediately uses the cached profile in 1 request
+        _ = try await client.complete(context: context, config: config, apiKey: "test-key")
+        #expect(transport.recordedRequests.count == 5)
+        let req5Body = try #require(try JSONSerialization.jsonObject(with: transport.recordedRequests[4].body) as? [String: Any])
+        #expect(req5Body["max_completion_tokens"] != nil)
+        #expect(req5Body["temperature"] == nil)
+        #expect(req5Body["chat_template_kwargs"] == nil)
+
+        // testConnection uses the same path and cached profile
+        try await client.testConnection(config: config, apiKey: "test-key", timeoutSeconds: 12)
+        #expect(transport.recordedRequests.count == 6)
+        #expect(transport.recordedRequests[5].timeoutInterval == 12)
+
+        // 2. Unadjustable 400 (thinkingMode = .auto so no thinking params, unrelated error message) sends only 1 request
+        let unadjustableTransport = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 400, body: Data("Invalid request: context length exceeded".utf8)))
+        ])
+        let unadjustableClient = OpenAICompatibleClient(transport: unadjustableTransport)
+        let autoConfig = KnotConfig(baseURL: "https://api.example.com/v1", modelName: "plain-model", thinkingMode: .auto)
+        do {
+            _ = try await unadjustableClient.complete(context: context, config: autoConfig)
+            Issue.record("Expected HTTP 400 error")
+        } catch let error as LLMError {
+            #expect(error == .httpError(statusCode: 400, message: "Invalid request: context length exceeded"))
+            #expect(unadjustableTransport.recordedRequests.count == 1)
+        }
+
+        // 3. Failed thinking-content parse retries without echoing thinking text as assistant message
+        let reasoningOnlyBody = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "finish_reason": "stop",
+                "message": [
+                    "content": "",
+                    "reasoning_content": "纯思考过程，不应放进重试的 assistant 消息",
+                ],
+            ]]
+        ])
+        let thinkRetryTransport = MockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: reasoningOnlyBody)),
+            .success(LLMHTTPResponse(statusCode: 200, body: validDraft)),
+        ])
+        let thinkRetryClient = OpenAICompatibleClient(transport: thinkRetryTransport)
+        _ = try await thinkRetryClient.complete(context: context, config: autoConfig)
+        #expect(thinkRetryTransport.recordedRequests.count == 2)
+        let retryReqBody = try #require(try JSONSerialization.jsonObject(with: thinkRetryTransport.recordedRequests[1].body) as? [String: Any])
+        let retryMessages = try #require(retryReqBody["messages"] as? [[String: Any]])
+        #expect(!retryMessages.contains(where: { ($0["role"] as? String) == "assistant" }))
+        let retryRaw = String(data: thinkRetryTransport.recordedRequests[1].body, encoding: .utf8) ?? ""
+        #expect(!retryRaw.contains("纯思考过程"))
+    }
 }

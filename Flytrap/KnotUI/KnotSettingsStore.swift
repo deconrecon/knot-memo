@@ -12,6 +12,24 @@ final class KnotSettingsStore: ObservableObject {
 
     private static let configStorageKey = "knot.config.v1"
 
+    nonisolated private static let debugRootDirectoryURL: URL? = {
+        guard let debugRoot = ProcessInfo.processInfo.environment["KNOT_DEBUG_ROOT"],
+              !debugRoot.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: (debugRoot as NSString).expandingTildeInPath, isDirectory: true)
+    }()
+
+    nonisolated static let appSupportDirectoryURL: URL = {
+        if let debugRoot = debugRootDirectoryURL {
+            return debugRoot.appendingPathComponent(".knot-debug-support", isDirectory: true)
+        }
+        return URL(
+            fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Knot",
+            isDirectory: true
+        )
+    }()
+
     private let defaults: UserDefaults
     private let keychain: KeychainStoring
 
@@ -23,7 +41,7 @@ final class KnotSettingsStore: ObservableObject {
             if newResolved != resolvedLanguage {
                 resolvedLanguage = newResolved
                 onLanguageChanged?(newResolved)
-                if !config.isRootDirectoryConfigured {
+                if !config.isRootDirectoryConfigured || isLibraryMissing {
                     taxonomy = Taxonomy.defaultTaxonomy(for: newResolved)
                 }
             }
@@ -46,12 +64,20 @@ final class KnotSettingsStore: ObservableObject {
     @Published private(set) var apiKey: String
     @Published private(set) var resolvedLanguage: ResolvedLanguage
     @Published private(set) var taxonomy: Taxonomy
+    @Published private(set) var isLibraryMissing: Bool = false
 
     var onHotkeySettingsChanged: (() -> Void)?
     var onLanguageChanged: ((ResolvedLanguage) -> Void)?
     var onRootDirectoryChanged: (() -> Void)?
 
+    private struct TaxonomyFileSignature: Equatable {
+        let filePath: String
+        let modificationDate: Date?
+        let fileSize: Int?
+    }
+
     private var isBootstrapping = true
+    private var lastTaxonomySignature: TaxonomyFileSignature? = nil
 
     init(
         defaults: UserDefaults = .standard,
@@ -98,14 +124,35 @@ final class KnotSettingsStore: ObservableObject {
     // MARK: - Derived Configuration
 
     var rootDirectoryURL: URL? {
+        resolvedRootDirectoryURL(for: config.rootDirectoryPath)
+    }
+
+    /// Resolves a configured path string into a library URL, honoring `KNOT_DEBUG_ROOT` if set.
+    func resolvedRootDirectoryURL(for path: String) -> URL? {
         // KNOT-HOOK (debug): KNOT_DEBUG_ROOT points this process at another library without touching saved settings
-        if let debugRoot = ProcessInfo.processInfo.environment["KNOT_DEBUG_ROOT"], !debugRoot.isEmpty {
-            return URL(fileURLWithPath: (debugRoot as NSString).expandingTildeInPath, isDirectory: true)
+        if let debugRootURL = Self.debugRootDirectoryURL {
+            return debugRootURL
         }
-        let trimmed = config.rootDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let expanded = (trimmed as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+
+    /// Re-checks whether the configured memory root folder currently exists on disk and caches the result.
+    @discardableResult
+    func refreshLibraryStatus() -> Bool {
+        guard let rootURL = rootDirectoryURL else {
+            if isLibraryMissing {
+                isLibraryMissing = false
+            }
+            return false
+        }
+        let missing = !MemoryStore(rootDirectory: rootURL).libraryExists
+        if isLibraryMissing != missing {
+            isLibraryMissing = missing
+        }
+        return missing
     }
 
     var needsInitialSetup: Bool {
@@ -135,69 +182,136 @@ final class KnotSettingsStore: ObservableObject {
         config = updated
     }
 
-    func saveAPIKey(_ newKey: String) {
+    func saveAPIKey(_ newKey: String) throws {
         let trimmed = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
         apiKey = trimmed
         if trimmed.isEmpty {
-            try? keychain.delete(account: KeychainStore.apiKeyAccount)
+            try keychain.delete(account: KeychainStore.apiKeyAccount)
         } else {
-            try? keychain.save(secret: trimmed, account: KeychainStore.apiKeyAccount)
+            try keychain.save(secret: trimmed, account: KeychainStore.apiKeyAccount)
         }
     }
 
-    func clearAPIKey() {
-        saveAPIKey("")
+    func clearAPIKey() throws {
+        try saveAPIKey("")
     }
 
     // MARK: - Taxonomy Management
 
     func reloadTaxonomy() {
         guard let rootURL = rootDirectoryURL else {
+            if isLibraryMissing {
+                isLibraryMissing = false
+            }
+            lastTaxonomySignature = nil
+            taxonomy = Taxonomy.defaultTaxonomy(for: resolvedLanguage)
+            return
+        }
+        guard !refreshLibraryStatus() else {
+            lastTaxonomySignature = nil
             taxonomy = Taxonomy.defaultTaxonomy(for: resolvedLanguage)
             return
         }
         let store = TaxonomyStore(rootDirectory: rootURL)
         if let loaded = try? store.loadOrCreate(defaultLanguage: resolvedLanguage) {
             taxonomy = loaded
+            lastTaxonomySignature = readTaxonomyFileSignature(for: rootURL)
         } else {
+            lastTaxonomySignature = nil
             taxonomy = Taxonomy.defaultTaxonomy(for: resolvedLanguage)
         }
     }
 
+    /// Re-reads `.knot/taxonomy.json` only when its modification date or file size changed on disk.
+    /// Keeps the current in-memory taxonomy if reading or decoding fails.
+    func reloadTaxonomyIfChanged() {
+        guard let rootURL = rootDirectoryURL else {
+            if isLibraryMissing {
+                isLibraryMissing = false
+            }
+            lastTaxonomySignature = nil
+            return
+        }
+        guard !refreshLibraryStatus() else {
+            lastTaxonomySignature = nil
+            return
+        }
+        let currentSignature = readTaxonomyFileSignature(for: rootURL)
+        guard currentSignature != lastTaxonomySignature else {
+            return
+        }
+        guard let currentSignature else {
+            lastTaxonomySignature = nil
+            return
+        }
+        let fileURL = TaxonomyStore(rootDirectory: rootURL).taxonomyFileURL
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(Taxonomy.self, from: data),
+              !decoded.categories.isEmpty else {
+            return
+        }
+        taxonomy = decoded
+        lastTaxonomySignature = currentSignature
+    }
+
+    private func readTaxonomyFileSignature(for rootURL: URL) -> TaxonomyFileSignature? {
+        let fileURL = TaxonomyStore(rootDirectory: rootURL).taxonomyFileURL
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        return TaxonomyFileSignature(
+            filePath: fileURL.path,
+            modificationDate: values?.contentModificationDate,
+            fileSize: values?.fileSize
+        )
+    }
+
     func addCategory(name: String, description: String) throws {
-        var updated = taxonomy
-        try updated.addCategory(name: name, description: description)
-        try persistTaxonomy(updated)
-        taxonomy = updated
+        try mutateTaxonomy { taxonomy in
+            try taxonomy.addCategory(name: name, description: description)
+        }
     }
 
     func removeCategory(name: String) throws {
-        var updated = taxonomy
-        try updated.removeCategory(name: name)
-        try persistTaxonomy(updated)
-        taxonomy = updated
+        try mutateTaxonomy { taxonomy in
+            try taxonomy.removeCategory(name: name)
+        }
     }
 
     func updateCategoryDescription(name: String, description: String) throws {
-        var updated = taxonomy
-        try updated.updateDescription(for: name, description: description)
-        try persistTaxonomy(updated)
-        taxonomy = updated
+        try mutateTaxonomy { taxonomy in
+            try taxonomy.updateDescription(for: name, description: description)
+        }
     }
 
-    func createCategoryIfNeeded(name: String) {
+    func createCategoryIfNeeded(name: String) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if taxonomy.contains(name: trimmed) {
             return
         }
-        try? addCategory(name: trimmed, description: "")
+        do {
+            try addCategory(name: trimmed, description: "")
+        } catch TaxonomyError.duplicateCategory {
+            reloadTaxonomy()
+        }
     }
 
-    private func persistTaxonomy(_ updated: Taxonomy) throws {
-        guard let rootURL = rootDirectoryURL else { return }
-        let store = TaxonomyStore(rootDirectory: rootURL)
-        try store.save(updated)
+    private func mutateTaxonomy(_ mutate: (inout Taxonomy) throws -> Void) throws {
+        if let rootURL = rootDirectoryURL {
+            let store = TaxonomyStore(rootDirectory: rootURL)
+            let saved = try store.update(defaultLanguage: resolvedLanguage) { taxonomy in
+                try mutate(&taxonomy)
+            }
+            taxonomy = saved
+            lastTaxonomySignature = readTaxonomyFileSignature(for: rootURL)
+        } else {
+            var updated = taxonomy
+            try mutate(&updated)
+            taxonomy = updated
+            lastTaxonomySignature = nil
+        }
     }
 
     // MARK: - Persistence & System Integration

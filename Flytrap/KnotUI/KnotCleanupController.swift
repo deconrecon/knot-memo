@@ -10,6 +10,10 @@ final class KnotCleanupController: ObservableObject {
     private static let initialDelaySeconds: TimeInterval = 30
     private static let debugInitialDelaySeconds: TimeInterval = 2
     private static let repeatIntervalSeconds: TimeInterval = 24 * 60 * 60
+    private static let isDebugCleanupNow: Bool =
+        ProcessInfo.processInfo.environment["KNOT_DEBUG_CLEANUP_NOW"] == "1"
+    private static let isDebugCleanupUndo: Bool =
+        ProcessInfo.processInfo.environment["KNOT_DEBUG_CLEANUP_UNDO"] == "1"
 
     @Published private(set) var pendingConfirmation: [StoredMemoryEntry] = []
     @Published private(set) var lastRun: ArchiveRunResult? = nil
@@ -26,6 +30,9 @@ final class KnotCleanupController: ObservableObject {
 
     private var initialTimer: Timer?
     private var dailyTimer: Timer?
+    private var pendingConfirmationRootURL: URL? = nil
+    private var lastRunRootURL: URL? = nil
+    private var rootDirectoryObserver: AnyCancellable?
 
     init(
         settingsStore: KnotSettingsStore = .shared,
@@ -33,14 +40,18 @@ final class KnotCleanupController: ObservableObject {
     ) {
         self.settingsStore = settingsStore
         self.findController = findController
+        self.rootDirectoryObserver = settingsStore.$config
+            .map(\.rootDirectoryPath)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.clearLibraryBoundState()
+            }
     }
 
-    private var isDebugCleanupNow: Bool {
-        ProcessInfo.processInfo.environment["KNOT_DEBUG_CLEANUP_NOW"] == "1"
-    }
-
-    private var isDebugCleanupUndo: Bool {
-        ProcessInfo.processInfo.environment["KNOT_DEBUG_CLEANUP_UNDO"] == "1"
+    deinit {
+        initialTimer?.invalidate()
+        dailyTimer?.invalidate()
     }
 
     // MARK: - Scheduling
@@ -49,7 +60,7 @@ final class KnotCleanupController: ObservableObject {
         initialTimer?.invalidate()
         dailyTimer?.invalidate()
 
-        let delay = isDebugCleanupNow ? Self.debugInitialDelaySeconds : Self.initialDelaySeconds
+        let delay = Self.isDebugCleanupNow ? Self.debugInitialDelaySeconds : Self.initialDelaySeconds
         initialTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -71,17 +82,23 @@ final class KnotCleanupController: ObservableObject {
               !isRunning else {
             return
         }
+        guard MemoryStore(rootDirectory: rootURL).libraryExists else {
+            return
+        }
 
         isRunning = true
         let today = MemoryTasks.formatDate(Date())
         let excludedPaths: Set<String> = findController.busyRelativePath.map { [$0] } ?? []
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
-        let debugNow = isDebugCleanupNow
+        let debugNow = Self.isDebugCleanupNow
 
         Task { [weak self] in
-            let planOutcome: Result<TemporaryMemoryCleanup.CleanupPlan, Error> = await Task.detached(priority: .utility) {
+            let planOutcome = await Task.detached(priority: .utility) { () -> Result<TemporaryMemoryCleanup.CleanupPlan, Error> in
                 let store = MemoryStore(rootDirectory: rootURL)
+                guard store.libraryExists else {
+                    return .success(TemporaryMemoryCleanup.CleanupPlan(due: [], protected: []))
+                }
                 return Result {
                     let entries = try store.loadAllMemories()
                     return TemporaryMemoryCleanup.plan(
@@ -93,6 +110,11 @@ final class KnotCleanupController: ObservableObject {
             }.value
 
             guard let self else { return }
+
+            guard self.settingsStore.rootDirectoryURL?.standardizedFileURL == rootURL.standardizedFileURL else {
+                self.isRunning = false
+                return
+            }
 
             switch planOutcome {
             case .failure(let error):
@@ -115,27 +137,34 @@ final class KnotCleanupController: ObservableObject {
                     }
                 }
 
-                guard !plan.due.isEmpty else {
+                // Re-exclude any memory that entered edit/supplement mode while scanning.
+                let currentBusyPath = self.findController.busyRelativePath
+                let dueEntries = currentBusyPath.map { busy in
+                    plan.due.filter { $0.relativePath != busy }
+                } ?? plan.due
+
+                guard !dueEntries.isEmpty else {
                     self.isRunning = false
                     return
                 }
 
-                if plan.requiresConfirmation {
+                if dueEntries.count >= TemporaryMemoryCleanup.confirmationThreshold {
                     self.isRunning = false
-                    self.pendingConfirmation = plan.due
+                    self.pendingConfirmation = dueEntries
+                    self.pendingConfirmationRootURL = rootURL
                     NSLog(
                         "[KnotCleanup] %@",
-                        "\(plan.due.count) expired temporary memories require confirmation before archiving"
+                        "\(dueEntries.count) expired temporary memories require confirmation before archiving"
                     )
                     if debugNow {
-                        self.writeDebugLine("[KNOT-CLEANUP-DEBUG] needsConfirmation=\(plan.due.count)")
+                        self.writeDebugLine("[KNOT-CLEANUP-DEBUG] needsConfirmation=\(dueEntries.count)")
                     }
                     self.scheduleDebugBannerSnapshotIfNeeded()
                     return
                 }
 
                 self.performArchive(
-                    entries: plan.due,
+                    entries: dueEntries,
                     rootURL: rootURL,
                     taxonomy: taxonomySnapshot,
                     language: languageSnapshot,
@@ -149,31 +178,79 @@ final class KnotCleanupController: ObservableObject {
 
     func confirmPendingArchive() {
         guard !isRunning, !pendingConfirmation.isEmpty else { return }
-        guard let rootURL = settingsStore.rootDirectoryURL else {
+        guard let rootURL = pendingConfirmationRootURL ?? settingsStore.rootDirectoryURL else {
             presentToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
             return
         }
 
-        let entries = pendingConfirmation
+        let originalPaths = Set(pendingConfirmation.map(\.relativePath))
         pendingConfirmation = []
+        pendingConfirmationRootURL = nil
         isRunning = true
 
-        performArchive(
-            entries: entries,
-            rootURL: rootURL,
-            taxonomy: settingsStore.taxonomy,
-            language: settingsStore.resolvedLanguage,
-            debugNow: isDebugCleanupNow
-        )
+        let today = MemoryTasks.formatDate(Date())
+        let initialBusyPaths: Set<String> = findController.busyRelativePath.map { [$0] } ?? []
+        let taxonomySnapshot = settingsStore.taxonomy
+        let languageSnapshot = settingsStore.resolvedLanguage
+        let debugNow = Self.isDebugCleanupNow
+
+        Task { [weak self] in
+            let planOutcome = await Task.detached(priority: .userInitiated) { () -> Result<TemporaryMemoryCleanup.CleanupPlan, Error> in
+                let store = MemoryStore(rootDirectory: rootURL)
+                guard store.libraryExists else {
+                    return .success(TemporaryMemoryCleanup.CleanupPlan(due: [], protected: []))
+                }
+                return Result {
+                    let entries = try store.loadAllMemories()
+                    return TemporaryMemoryCleanup.plan(
+                        entries: entries,
+                        today: today,
+                        excludedPaths: initialBusyPaths
+                    )
+                }
+            }.value
+
+            guard let self else { return }
+
+            switch planOutcome {
+            case .failure(let error):
+                self.isRunning = false
+                NSLog("[KnotCleanup] Failed to re-verify pending cleanup: %@", error.localizedDescription)
+                self.presentToast(
+                    self.settingsStore.tf(.cleanupFailedToast, error.localizedDescription),
+                    isError: true
+                )
+
+            case .success(let freshPlan):
+                let currentBusyPath = self.findController.busyRelativePath
+                let confirmedEntries = freshPlan.due.filter { entry in
+                    originalPaths.contains(entry.relativePath) && entry.relativePath != currentBusyPath
+                }
+
+                guard !confirmedEntries.isEmpty else {
+                    self.isRunning = false
+                    return
+                }
+
+                self.performArchive(
+                    entries: confirmedEntries,
+                    rootURL: rootURL,
+                    taxonomy: taxonomySnapshot,
+                    language: languageSnapshot,
+                    debugNow: debugNow
+                )
+            }
+        }
     }
 
     func postponePendingArchive() {
         pendingConfirmation = []
+        pendingConfirmationRootURL = nil
     }
 
     func undoLastRun() {
         guard !isRunning, let run = lastRun else { return }
-        guard let rootURL = settingsStore.rootDirectoryURL else {
+        guard let rootURL = lastRunRootURL ?? settingsStore.rootDirectoryURL else {
             presentToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
             return
         }
@@ -181,7 +258,7 @@ final class KnotCleanupController: ObservableObject {
         let taxonomySnapshot = settingsStore.taxonomy
         let languageSnapshot = settingsStore.resolvedLanguage
         let retentionDays = settingsStore.config.clampedTemporaryRetentionDays
-        let shouldLogDebugRestore = isDebugCleanupNow || isDebugCleanupUndo
+        let shouldLogDebugRestore = Self.isDebugCleanupNow || Self.isDebugCleanupUndo
         isRunning = true
 
         Task { [weak self] in
@@ -209,20 +286,34 @@ final class KnotCleanupController: ObservableObject {
                 if shouldLogDebugRestore {
                     self.writeDebugLine("[KNOT-CLEANUP-DEBUG] restored=\(restoreResult.items.count)")
                 }
-                self.lastRun = nil
-                self.showUndoNotice = false
-                self.findController.reloadSnapshot()
 
-                if let indexError = restoreResult.indexError {
-                    NSLog("[KnotCleanup] Index rebuild failed after restore: %@", indexError.localizedDescription)
-                    self.presentToast(
-                        self.settingsStore.tf(.settingsIndexRebuildFailed, indexError.localizedDescription),
-                        isError: true
-                    )
-                } else if restoreResult.items.isEmpty, let firstFailure = restoreResult.failures.first {
+                let isSameLibrary = self.settingsStore.rootDirectoryURL?.standardizedFileURL == rootURL.standardizedFileURL
+                if let remainingRun = run.remaining(after: restoreResult) {
+                    if isSameLibrary {
+                        self.lastRun = remainingRun
+                        self.lastRunRootURL = rootURL
+                        self.showUndoNotice = true
+                    }
+                } else {
+                    self.lastRun = nil
+                    self.lastRunRootURL = nil
+                    self.showUndoNotice = false
+                }
+
+                if !restoreResult.items.isEmpty && isSameLibrary {
+                    self.findController.reloadSnapshot()
+                }
+
+                if let firstFailure = restoreResult.failures.first {
                     NSLog("[KnotCleanup] Restore failed for %@: %@", firstFailure.path, firstFailure.reason)
                     self.presentToast(
                         self.settingsStore.tf(.cleanupRestoreFailedToast, firstFailure.reason),
+                        isError: true
+                    )
+                } else if let indexError = restoreResult.indexError {
+                    NSLog("[KnotCleanup] Index rebuild failed after restore: %@", indexError.localizedDescription)
+                    self.presentToast(
+                        self.settingsStore.tf(.settingsIndexRebuildFailed, indexError.localizedDescription),
                         isError: true
                     )
                 } else {
@@ -233,6 +324,7 @@ final class KnotCleanupController: ObservableObject {
                 }
 
             case .failure(let error):
+                // Keep lastRun, lastRunRootURL, and showUndoNotice intact so the user can retry.
                 NSLog("[KnotCleanup] Restore failed: %@", error.localizedDescription)
                 self.presentToast(
                     self.settingsStore.tf(.cleanupRestoreFailedToast, error.localizedDescription),
@@ -242,13 +334,28 @@ final class KnotCleanupController: ObservableObject {
         }
     }
 
-    func presentManualArchive(_ run: ArchiveRunResult) {
+    func presentManualArchive(_ run: ArchiveRunResult, rootURL: URL? = nil) {
         guard !run.items.isEmpty else { return }
+        let effectiveRootURL = rootURL ?? settingsStore.rootDirectoryURL
+        if let effectiveRootURL,
+           let currentRoot = settingsStore.rootDirectoryURL,
+           currentRoot.standardizedFileURL != effectiveRootURL.standardizedFileURL {
+            return
+        }
         lastRun = run
+        lastRunRootURL = effectiveRootURL
         showUndoNotice = true
     }
 
     func dismissUndoNotice() {
+        showUndoNotice = false
+    }
+
+    private func clearLibraryBoundState() {
+        pendingConfirmation = []
+        pendingConfirmationRootURL = nil
+        lastRun = nil
+        lastRunRootURL = nil
         showUndoNotice = false
     }
 
@@ -265,7 +372,9 @@ final class KnotCleanupController: ObservableObject {
         dailyTimer = nil
         self.isRunning = false
         self.pendingConfirmation = pendingConfirmation
+        self.pendingConfirmationRootURL = nil
         self.lastRun = lastRun
+        self.lastRunRootURL = nil
         self.showUndoNotice = showUndoNotice
     }
 
@@ -307,13 +416,15 @@ final class KnotCleanupController: ObservableObject {
                     )
                 }
 
-                if !result.items.isEmpty {
+                if !result.items.isEmpty,
+                   self.settingsStore.rootDirectoryURL?.standardizedFileURL == rootURL.standardizedFileURL {
                     self.lastRun = result
+                    self.lastRunRootURL = rootURL
                     self.showUndoNotice = true
                     self.findController.reloadSnapshot()
                     self.scheduleDebugBannerSnapshotIfNeeded()
 
-                    if debugNow && self.isDebugCleanupUndo {
+                    if debugNow && Self.isDebugCleanupUndo {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                             MainActor.assumeIsolated {
                                 self?.undoLastRun()

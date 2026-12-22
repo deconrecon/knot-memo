@@ -46,19 +46,69 @@ public struct SupplementResult: Equatable, Sendable {
 /// Fault-tolerant parser for OpenAI-compatible chat completion JSON responses.
 public enum ResponseParser {
     /// Extracts assistant text from an OpenAI chat completion payload (`content`, falling back to
-    /// `reasoning_content` / `reasoning`) and parses it into an `LLMResponseAction`.
+    /// `reasoning_content` / `reasoning` only when not truncated) and parses it into an `LLMResponseAction`.
     public static func parseChatCompletionResponse(
         _ data: Data,
         maxQuestions: Int = 3
     ) throws -> LLMResponseAction {
-        let rawText = try extractAssistantText(from: data)
-        return try parseModelText(rawText, maxQuestions: maxQuestions)
+        let extracted = try extractCompletionMessage(from: data)
+        let isTruncated = extracted.finishReason == "length"
+
+        if let content = extracted.content {
+            if isTruncated {
+                if let action = parseContentStrictWithoutThinkingFallback(
+                    content,
+                    maxQuestions: maxQuestions
+                ) {
+                    return action
+                }
+                throw LLMError.outputTruncated
+            }
+            return try parseModelText(content, maxQuestions: maxQuestions)
+        }
+
+        if isTruncated {
+            throw LLMError.outputTruncated
+        }
+
+        if let reasoning = extracted.reasoning {
+            if let action = parseFromThinkingText(reasoning, maxQuestions: maxQuestions) {
+                return action
+            }
+            // Do not echo thinking text back as an assistant reply on retry.
+            throw LLMError.invalidJSON(rawOutput: "")
+        }
+
+        throw LLMError.emptyResponse
     }
 
     /// Extracts assistant text from an OpenAI chat completion payload and parses it into a `SupplementResult`.
     public static func parseSupplementResponse(_ data: Data) throws -> SupplementResult {
-        let rawText = try extractAssistantText(from: data)
-        return try parseSupplementModelText(rawText)
+        let extracted = try extractCompletionMessage(from: data)
+        let isTruncated = extracted.finishReason == "length"
+
+        if let content = extracted.content {
+            if isTruncated {
+                if let result = parseSupplementContentStrictWithoutThinkingFallback(content) {
+                    return result
+                }
+                throw LLMError.outputTruncated
+            }
+            return try parseSupplementModelText(content)
+        }
+
+        if isTruncated {
+            throw LLMError.outputTruncated
+        }
+
+        if let reasoning = extracted.reasoning {
+            if let result = parseSupplementFromThinkingText(reasoning) {
+                return result
+            }
+            throw LLMError.invalidJSON(rawOutput: "")
+        }
+
+        throw LLMError.emptyResponse
     }
 
     /// Parses raw model output for a supplement merge request into a `SupplementResult`.
@@ -70,17 +120,22 @@ public enum ResponseParser {
         }
 
         let strippedThink = stripThinkBlocks(trimmed)
-        let primaryText = stripCodeFenceLines(strippedThink)
-
-        if let result = tryParseSupplementCandidates(from: primaryText) {
+        if let result = tryParseSupplementCandidates(from: strippedThink) {
+            return result
+        }
+        let strippedFences = stripCodeFenceLines(strippedThink)
+        if strippedFences != strippedThink,
+           let result = tryParseSupplementCandidates(from: strippedFences) {
             return result
         }
 
+        // Unclosed <think> or thinking-only output: fall back strictly (last JSON object, requiring body AND summary).
         if strippedThink != trimmed {
-            let fallbackText = stripCodeFenceLines(trimmed)
-            if let result = tryParseSupplementCandidates(from: fallbackText) {
+            if let result = parseSupplementFromThinkingText(trimmed) {
                 return result
             }
+            let nonThinking = strippedThink.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LLMError.invalidJSON(rawOutput: nonThinking.isEmpty ? "" : nonThinking)
         }
 
         throw LLMError.invalidJSON(rawOutput: rawText)
@@ -145,33 +200,10 @@ public enum ResponseParser {
         }
     }
 
-    public static func extractAssistantText(from data: Data) throws -> String {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = root["choices"] as? [[String: Any]],
-              let firstChoice = choices.first,
-              let message = firstChoice["message"] as? [String: Any] else {
-            let preview = String(data: data, encoding: .utf8) ?? ""
-            throw LLMError.invalidJSON(rawOutput: preview)
-        }
-
-        if let content = message["content"] as? String,
-           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return content
-        }
-        if let reasoningContent = message["reasoning_content"] as? String,
-           !reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return reasoningContent
-        }
-        if let reasoning = message["reasoning"] as? String,
-           !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return reasoning
-        }
-        throw LLMError.emptyResponse
-    }
-
     /// Parses raw model output with full fault tolerance:
-    /// strips `<think>...</think>` (including unclosed), removes code fences, extracts top-level
-    /// `{...}` with string-escape-aware brace balancing, removes trailing commas, and fills defaults.
+    /// strips leading `<think>...</think>` blocks, extracts top-level `{...}` with string-escape-aware
+    /// brace balancing, removes trailing commas, escapes bare control chars inside strings on retry,
+    /// falls back to stripping code fences only when needed, and fills defaults.
     public static func parseModelText(
         _ rawText: String,
         maxQuestions: Int = 3
@@ -182,21 +214,157 @@ public enum ResponseParser {
         }
 
         let strippedThink = stripThinkBlocks(trimmed)
-        let primaryText = stripCodeFenceLines(strippedThink)
-
-        if let action = tryParseCandidates(from: primaryText, maxQuestions: maxQuestions) {
+        if let action = tryParseCandidates(from: strippedThink, maxQuestions: maxQuestions) {
+            return action
+        }
+        let strippedFences = stripCodeFenceLines(strippedThink)
+        if strippedFences != strippedThink,
+           let action = tryParseCandidates(from: strippedFences, maxQuestions: maxQuestions) {
             return action
         }
 
-        // Fallback: if an unclosed `<think>` swallowed the JSON object, try scanning raw text.
+        // Fallback: if an unclosed `<think>` swallowed the JSON object, scan thinking text strictly
+        // (last complete JSON object only, requiring an explicit `action` field).
         if strippedThink != trimmed {
-            let fallbackText = stripCodeFenceLines(trimmed)
-            if let action = tryParseCandidates(from: fallbackText, maxQuestions: maxQuestions) {
+            if let action = parseFromThinkingText(trimmed, maxQuestions: maxQuestions) {
                 return action
             }
+            let nonThinking = strippedThink.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LLMError.invalidJSON(rawOutput: nonThinking.isEmpty ? "" : nonThinking)
         }
 
         throw LLMError.invalidJSON(rawOutput: rawText)
+    }
+
+    // MARK: - Completion Extraction & Strict Thinking Helpers
+
+    private struct ExtractedCompletionMessage {
+        let content: String?
+        let reasoning: String?
+        let finishReason: String?
+    }
+
+    private static func extractCompletionMessage(from data: Data) throws -> ExtractedCompletionMessage {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = root["choices"] as? [[String: Any]],
+              let firstChoice = choices.first,
+              let message = firstChoice["message"] as? [String: Any] else {
+            let preview = String(data: data, encoding: .utf8) ?? ""
+            throw LLMError.invalidJSON(rawOutput: preview)
+        }
+
+        let finishReason = (firstChoice["finish_reason"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        let content: String?
+        if let rawContent = message["content"] as? String,
+           !rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            content = rawContent
+        } else {
+            content = nil
+        }
+
+        let reasoning: String?
+        if let rc = message["reasoning_content"] as? String,
+           !rc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoning = rc
+        } else if let r = message["reasoning"] as? String,
+                  !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasoning = r
+        } else {
+            reasoning = nil
+        }
+
+        return ExtractedCompletionMessage(
+            content: content,
+            reasoning: reasoning,
+            finishReason: finishReason
+        )
+    }
+
+    private static func parseContentStrictWithoutThinkingFallback(
+        _ rawText: String,
+        maxQuestions: Int
+    ) -> LLMResponseAction? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let strippedThink = stripThinkBlocks(trimmed)
+        if let action = tryParseCandidates(from: strippedThink, maxQuestions: maxQuestions) {
+            return action
+        }
+        let strippedFences = stripCodeFenceLines(strippedThink)
+        if strippedFences != strippedThink {
+            return tryParseCandidates(from: strippedFences, maxQuestions: maxQuestions)
+        }
+        return nil
+    }
+
+    private static func parseSupplementContentStrictWithoutThinkingFallback(
+        _ rawText: String
+    ) -> SupplementResult? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let strippedThink = stripThinkBlocks(trimmed)
+        if let result = tryParseSupplementCandidates(from: strippedThink) {
+            return result
+        }
+        let strippedFences = stripCodeFenceLines(strippedThink)
+        if strippedFences != strippedThink {
+            return tryParseSupplementCandidates(from: strippedFences)
+        }
+        return nil
+    }
+
+    private static func parseFromThinkingText(
+        _ text: String,
+        maxQuestions: Int
+    ) -> LLMResponseAction? {
+        if let action = tryParseLastCandidateStrictly(from: text, maxQuestions: maxQuestions) {
+            return action
+        }
+        let strippedFences = stripCodeFenceLines(text)
+        if strippedFences != text {
+            return tryParseLastCandidateStrictly(from: strippedFences, maxQuestions: maxQuestions)
+        }
+        return nil
+    }
+
+    private static func parseSupplementFromThinkingText(_ text: String) -> SupplementResult? {
+        if let result = tryParseLastSupplementCandidateStrictly(from: text) {
+            return result
+        }
+        let strippedFences = stripCodeFenceLines(text)
+        if strippedFences != text {
+            return tryParseLastSupplementCandidateStrictly(from: strippedFences)
+        }
+        return nil
+    }
+
+    private static func tryParseLastCandidateStrictly(
+        from text: String,
+        maxQuestions: Int
+    ) -> LLMResponseAction? {
+        let candidates = extractTopLevelJSONObjects(from: text)
+        guard let last = candidates.last,
+              let dict = parseJSONObject(last) else {
+            return nil
+        }
+        return decodeAction(from: dict, maxQuestions: maxQuestions, requireExplicitAction: true)
+    }
+
+    private static func tryParseLastSupplementCandidateStrictly(from text: String) -> SupplementResult? {
+        let candidates = extractTopLevelJSONObjects(from: text)
+        guard let last = candidates.last,
+              let dict = parseJSONObject(last) else {
+            return nil
+        }
+        let body = stringValue(dict["body"])
+        let summary = stringValue(dict["summary"])
+        guard !body.isEmpty && !summary.isEmpty else {
+            return nil
+        }
+        return SupplementResult(body: body, summary: summary)
     }
 
     // MARK: - Cleaning & Extraction Helpers
@@ -204,8 +372,12 @@ public enum ResponseParser {
     static func stripThinkBlocks(_ text: String) -> String {
         var result = text
 
-        // Remove all complete <think>...</think> blocks (case-insensitive).
+        // Only strip <think> blocks that begin before the first `{` so `<think>...</think>` inside
+        // JSON string values is preserved verbatim.
         while let openRange = result.range(of: "<think>", options: .caseInsensitive) {
+            if let firstBrace = result.firstIndex(of: "{"), openRange.lowerBound > firstBrace {
+                break
+            }
             if let closeRange = result.range(
                 of: "</think>",
                 options: .caseInsensitive,
@@ -213,18 +385,91 @@ public enum ResponseParser {
             ) {
                 result.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
             } else {
-                // Unclosed <think>: remove from <think> to end.
+                // Unclosed <think> before JSON: remove from <think> to end.
                 result.removeSubrange(openRange.lowerBound..<result.endIndex)
                 break
             }
         }
 
-        // Handle stray closing </think> with no opening tag.
+        // Handle stray closing </think> with no opening tag only if no JSON object started before it.
         if let orphanClose = result.range(of: "</think>", options: .caseInsensitive) {
-            result.removeSubrange(result.startIndex..<orphanClose.upperBound)
+            let prefix = result[result.startIndex..<orphanClose.lowerBound]
+            if !containsJSONObjectStart(prefix) {
+                result.removeSubrange(result.startIndex..<orphanClose.upperBound)
+            }
         }
 
         return result
+    }
+
+    private static func containsJSONObjectStart(_ text: Substring) -> Bool {
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx] == "{" {
+                var look = text.index(after: idx)
+                while look < text.endIndex {
+                    let ch = text[look]
+                    if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                        look = text.index(after: look)
+                    } else {
+                        break
+                    }
+                }
+                if look < text.endIndex && text[look] == "\"" {
+                    return true
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return false
+    }
+
+    static func escapeControlCharsInStrings(in json: String) -> String {
+        let scalars = Array(json.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count + 16)
+
+        var inString = false
+        var escaped = false
+
+        for sc in scalars {
+            if inString {
+                if escaped {
+                    out.append(sc)
+                    escaped = false
+                    continue
+                }
+                if sc == "\\" {
+                    out.append(sc)
+                    escaped = true
+                    continue
+                }
+                if sc == "\"" {
+                    out.append(sc)
+                    inString = false
+                    continue
+                }
+                switch sc {
+                case "\n":
+                    out.append("\\")
+                    out.append("n")
+                case "\r":
+                    out.append("\\")
+                    out.append("r")
+                case "\t":
+                    out.append("\\")
+                    out.append("t")
+                default:
+                    out.append(sc)
+                }
+            } else {
+                if sc == "\"" {
+                    inString = true
+                }
+                out.append(sc)
+            }
+        }
+        return String(out)
     }
 
     static func stripCodeFenceLines(_ text: String) -> String {
@@ -346,12 +591,25 @@ public enum ResponseParser {
 
     // MARK: - Decoding
 
+    private static func parseJSONObject(_ candidate: String) -> [String: Any]? {
+        let cleaned = removeTrailingCommas(in: candidate)
+        if let data = cleaned.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return dict
+        }
+        let escaped = escapeControlCharsInStrings(in: cleaned)
+        if escaped != cleaned,
+           let data = escaped.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return dict
+        }
+        return nil
+    }
+
     private static func tryParseCandidates(from text: String, maxQuestions: Int) -> LLMResponseAction? {
         let candidates = extractTopLevelJSONObjects(from: text)
         for candidate in candidates {
-            let cleaned = removeTrailingCommas(in: candidate)
-            guard let data = cleaned.data(using: .utf8),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let dict = parseJSONObject(candidate) else {
                 continue
             }
             if let action = decodeAction(from: dict, maxQuestions: maxQuestions) {
@@ -364,9 +622,7 @@ public enum ResponseParser {
     private static func tryParseSupplementCandidates(from text: String) -> SupplementResult? {
         let candidates = extractTopLevelJSONObjects(from: text)
         for candidate in candidates {
-            let cleaned = removeTrailingCommas(in: candidate)
-            guard let data = cleaned.data(using: .utf8),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let dict = parseJSONObject(candidate) else {
                 continue
             }
             let body = stringValue(dict["body"])
@@ -379,7 +635,11 @@ public enum ResponseParser {
         return nil
     }
 
-    private static func decodeAction(from dict: [String: Any], maxQuestions: Int) -> LLMResponseAction? {
+    private static func decodeAction(
+        from dict: [String: Any],
+        maxQuestions: Int,
+        requireExplicitAction: Bool = false
+    ) -> LLMResponseAction? {
         let rawAction = (dict["action"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -392,6 +652,10 @@ public enum ResponseParser {
 
         if rawAction == "draft" {
             return .draft(decodeDraftPayload(from: dict))
+        }
+
+        if requireExplicitAction {
+            return nil
         }
 
         // Tolerate missing `action` if structure unambiguously identifies ask or draft.

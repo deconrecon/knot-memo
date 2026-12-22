@@ -10,11 +10,21 @@ struct KnotPreviewView: View {
     @ObservedObject var settings: KnotSettingsStore
 
     @Environment(\.knotTheme) private var theme
+    @Environment(\.knotCommitPendingInput) private var commitPendingInput
 
     private enum FieldFocus: Hashable {
         case title
         case summary
         case newTag
+    }
+
+    private struct PlannedPathKey: Equatable {
+        let title: String
+        let category: String
+        let rootDirectoryPath: String
+        let categoryNames: [String]
+        let inboxName: String
+        let language: ResolvedLanguage
     }
 
     @FocusState private var focusedField: FieldFocus?
@@ -24,6 +34,18 @@ struct KnotPreviewView: View {
     @State private var newTagText: String = ""
     @State private var categoryMenuTriggerCount: Int = 0
     @State private var importanceMenuTriggerCount: Int = 0
+    @State private var cachedPlannedPath: String? = nil
+
+    private var plannedPathKey: PlannedPathKey {
+        PlannedPathKey(
+            title: context.draft.title,
+            category: context.draft.category,
+            rootDirectoryPath: settings.config.rootDirectoryPath,
+            categoryNames: settings.taxonomy.categoryNames,
+            inboxName: settings.taxonomy.inboxName,
+            language: settings.resolvedLanguage
+        )
+    }
 
     var body: some View {
         Group {
@@ -59,6 +81,12 @@ struct KnotPreviewView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 16)
             }
+        }
+        .onAppear {
+            cachedPlannedPath = controller.plannedRelativePath(for: context.draft)
+        }
+        .onChange(of: plannedPathKey) { _, _ in
+            cachedPlannedPath = controller.plannedRelativePath(for: context.draft)
         }
         .onChange(of: controller.previewCategoryMenuSignal) { _, _ in
             categoryMenuTriggerCount &+= 1
@@ -172,7 +200,8 @@ struct KnotPreviewView: View {
             }
 
             // Live target relative path
-            Text(verbatim: "→ \(controller.plannedRelativePath(for: context.draft))")
+            let displayPath = cachedPlannedPath ?? controller.plannedRelativePath(for: context.draft)
+            Text(verbatim: "→ \(displayPath)")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(theme.text2)
                 .lineLimit(1)
@@ -204,7 +233,10 @@ struct KnotPreviewView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button(action: { controller.send(.confirmSave) }) {
+            Button(action: {
+                commitPendingInput()
+                controller.send(.confirmSave)
+            }) {
                 HStack(spacing: 4) {
                     Text(settings.t(.actionRecordNote))
                         .font(.system(size: 12.5, weight: .medium))

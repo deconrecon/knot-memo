@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import KnotCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -58,12 +57,18 @@ struct KnotPanelView: View {
     var onToggleDictation: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onOpenLibrarySettings: (() -> Void)?
+    var onCommitMarkedText: (() -> String?)? = nil
     var onContentSizeChange: ((CGSize) -> Void)?
 
     @State private var textInput: String = ""
 
     private var isLegacyAgentActive: Bool {
         settings.config.enableLegacyAgentMode && appState.captureMode == .agent
+    }
+
+    private var isComposingState: Bool {
+        if case .composing = controller.state { return true }
+        return false
     }
 
     var body: some View {
@@ -93,6 +98,9 @@ struct KnotPanelView: View {
             },
             onSwitchToKnotMode: { appState.captureMode = .vault },
             onSubmitAgentPrimary: { appState.submitPrimary() },
+            onSubmitPrimary: { appState.submitPrimary() },
+            onSubmitSecondary: { appState.submitSecondary() },
+            onCommitPendingInput: { commitPendingInput() },
             onContentSizeChange: onContentSizeChange
         )
         .onDrop(of: [.fileURL, .url], isTargeted: $appState.isDragOver) { providers in
@@ -162,6 +170,25 @@ struct KnotPanelView: View {
         }
     }
 
+    private func commitPendingInput() {
+        let committed = onCommitMarkedText?()
+        guard !findController.isActive else { return }
+        if isLegacyAgentActive {
+            if let committed {
+                if textInput != committed {
+                    textInput = committed
+                }
+                appState.updateText(committed)
+            }
+        } else if case .composing = controller.state, let committed {
+            if textInput != committed {
+                textInput = committed
+            }
+            appState.updateText(committed)
+            controller.send(.updateInput(committed))
+        }
+    }
+
     private func currentAppStateText() -> String {
         for item in appState.currentSession.items {
             if case .text(let content) = item { return content }
@@ -170,19 +197,32 @@ struct KnotPanelView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !findController.isActive else { return false }
+        let canAcceptFiles = !isLegacyAgentActive && controller.canAcceptAttachments
+        let canAcceptLinks = isLegacyAgentActive || isComposingState
+        var accepted = false
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                guard canAcceptFiles else { continue }
+                accepted = true
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url, url.isFileURL else { return }
                     Task { @MainActor in
+                        guard !findController.isActive,
+                              !isLegacyAgentActive,
+                              controller.canAcceptAttachments else { return }
                         controller.importAttachments(from: [url])
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                guard canAcceptLinks else { continue }
+                accepted = true
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url,
                           url.scheme == "http" || url.scheme == "https" else { return }
                     Task { @MainActor in
+                        guard !findController.isActive,
+                              (isLegacyAgentActive || isComposingState) else { return }
                         let linkString = url.absoluteString
                         if textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             textInput = linkString
@@ -193,7 +233,7 @@ struct KnotPanelView: View {
                 }
             }
         }
-        return true
+        return accepted
     }
 }
 
@@ -232,6 +272,9 @@ struct KnotPanelShellView: View {
     var onSwitchToAgentMode: (() -> Void)? = nil
     var onSwitchToKnotMode: (() -> Void)? = nil
     var onSubmitAgentPrimary: (() -> Void)? = nil
+    var onSubmitPrimary: (() -> Void)? = nil
+    var onSubmitSecondary: (() -> Void)? = nil
+    var onCommitPendingInput: (() -> Void)? = nil
     var onContentSizeChange: ((CGSize) -> Void)? = nil
 
     @Environment(\.knotSolidGlassFallback) private var solidGlassFallback
@@ -241,9 +284,6 @@ struct KnotPanelShellView: View {
     @State private var isModelTooltipVisible: Bool = false
     @State private var modelTooltipHoverTask: Task<Void, Never>? = nil
     @State private var thinkingStartedAt: Date = Date()
-    @State private var thinkingElapsed: Double = 0
-
-    private let elapsedTimer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     private var theme: KnotTheme {
         KnotTheme.resolve(settings.config.theme)
@@ -265,8 +305,14 @@ struct KnotPanelShellView: View {
         }
     }
 
+    private var isComposingState: Bool {
+        if case .composing = controller.state { return true }
+        return false
+    }
+
     var body: some View {
-        let showDragHighlight = isDragOver && !isFindActive
+        let canAcceptDrop = !isFindActive && (isLegacyAgentActive || controller.canAcceptAttachments || isComposingState)
+        let showDragHighlight = isDragOver && canAcceptDrop
         VStack(spacing: 0) {
             cleanupBanner
             toastBanner
@@ -322,10 +368,10 @@ struct KnotPanelShellView: View {
             onContentSizeChange?(size)
         }
         .environment(\.knotTheme, theme)
+        .environment(\.knotCommitPendingInput, onCommitPendingInput ?? {})
         .onAppear {
             if case .thinking = controller.state {
                 thinkingStartedAt = Date()
-                thinkingElapsed = fixedThinkingElapsed ?? 0
             }
         }
         .onDisappear {
@@ -334,7 +380,6 @@ struct KnotPanelShellView: View {
         .onChange(of: controller.state) { _, newState in
             if case .thinking = newState {
                 thinkingStartedAt = Date()
-                thinkingElapsed = fixedThinkingElapsed ?? 0
             }
             if case .composing = newState {
                 // keep hover state as-is
@@ -351,10 +396,6 @@ struct KnotPanelShellView: View {
             if active {
                 cancelModelTooltipHover()
             }
-        }
-        .onReceive(elapsedTimer) { now in
-            guard fixedThinkingElapsed == nil, case .thinking = controller.state else { return }
-            thinkingElapsed = max(0, now.timeIntervalSince(thinkingStartedAt))
         }
     }
 
@@ -697,8 +738,17 @@ struct KnotPanelShellView: View {
                         .help(settings.t(.hintClickToRevealInFinder))
                     }
 
-                    if !isFindActive && controller.showOpenSettingsHint {
-                        Button(action: { onOpenSettings?() }) {
+                    let showSettingsAction = isFindActive
+                        ? findController.showOpenSettingsHint
+                        : controller.showOpenSettingsHint
+                    if showSettingsAction {
+                        Button(action: {
+                            if isFindActive {
+                                (onOpenLibrarySettings ?? onOpenSettings)?()
+                            } else {
+                                onOpenSettings?()
+                            }
+                        }) {
                             Text(settings.t(.actionOpenSettings))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(theme.accent)
@@ -795,11 +845,16 @@ struct KnotPanelShellView: View {
 
     @ViewBuilder
     private var findFooter: some View {
-        if findController.isEditing {
+        if let editState = findController.editState {
+            let isSaving = editState.isSaving
             // KNOT-HOOK: Find inline editing footer (Cmd+S Save with dirty dot, Esc Cancel)
             editSaveActionButton(
                 hasChanges: findController.hasUnsavedEdits,
-                action: { findController.saveEditing() }
+                isSaving: isSaving,
+                action: {
+                    onCommitPendingInput?()
+                    findController.saveEditing()
+                }
             )
 
             KnotKeycapActionButton(
@@ -807,6 +862,8 @@ struct KnotPanelShellView: View {
                 label: settings.t(.cancel),
                 action: { findController.handleEditEscape() }
             )
+            .disabled(isSaving)
+            .opacity(isSaving ? 0.45 : 1.0)
 
             Spacer(minLength: 4)
         } else if let supplementState = findController.supplementState {
@@ -833,13 +890,19 @@ struct KnotPanelShellView: View {
                 KnotKeycapActionButton(
                     keycap: "⌘↩",
                     label: settings.t(.findSupplementSubmitAI),
-                    action: { findController.submitSupplementToAI() }
+                    action: {
+                        onCommitPendingInput?()
+                        findController.submitSupplementToAI()
+                    }
                 )
 
                 KnotKeycapActionButton(
                     keycap: "⌘⇧↩",
                     label: settings.t(.findSupplementAppendDirect),
-                    action: { findController.appendSupplementVerbatim() }
+                    action: {
+                        onCommitPendingInput?()
+                        findController.appendSupplementVerbatim()
+                    }
                 )
 
                 KnotKeycapActionButton(
@@ -916,7 +979,11 @@ struct KnotPanelShellView: View {
         }
     }
 
-    private func editSaveActionButton(hasChanges: Bool, action: @escaping () -> Void) -> some View {
+    private func editSaveActionButton(
+        hasChanges: Bool,
+        isSaving: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: theme.usesKeycapChrome ? 5 : 3) {
                 if theme.usesKeycapChrome {
@@ -939,13 +1006,13 @@ struct KnotPanelShellView: View {
                         .foregroundColor(theme.text2)
                 }
 
-                if hasChanges {
+                if hasChanges && !isSaving {
                     Circle()
                         .fill(theme.accent)
                         .frame(width: 5, height: 5)
                 }
 
-                Text(settings.t(.saveNote))
+                Text(settings.t(isSaving ? .statusSaving : .saveNote))
                     .font(.system(size: 12))
                     .foregroundColor(theme.text2)
                     .lineLimit(1)
@@ -953,6 +1020,8 @@ struct KnotPanelShellView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isSaving)
+        .opacity(isSaving ? 0.45 : 1.0)
     }
 
     private static func truncatedDeleteTitle(_ title: String, limit: Int = 20) -> String {
@@ -1025,7 +1094,14 @@ struct KnotPanelShellView: View {
         KnotKeycapActionButton(
             keycap: "⌘↩",
             label: settings.t(.actionOrganizeShort),
-            action: { controller.send(.submitToAI) },
+            action: {
+                onCommitPendingInput?()
+                if let onSubmitPrimary {
+                    onSubmitPrimary()
+                } else {
+                    controller.send(.submitToAI)
+                }
+            },
             onHoverChanged: { handleOrganizeButtonHover($0) }
         )
         .anchorPreference(key: KnotOrganizeButtonAnchorKey.self, value: .bounds) { $0 }
@@ -1033,7 +1109,14 @@ struct KnotPanelShellView: View {
         KnotKeycapActionButton(
             keycap: "⌘⇧↩",
             label: settings.t(.actionSaveRawShort),
-            action: { controller.send(.saveRaw) }
+            action: {
+                onCommitPendingInput?()
+                if let onSubmitSecondary {
+                    onSubmitSecondary()
+                } else {
+                    controller.send(.saveRaw)
+                }
+            }
         )
     }
 
@@ -1072,20 +1155,23 @@ struct KnotPanelShellView: View {
         KnotKeycapActionButton(
             keycap: "⌘↩",
             label: settings.t(.saveNote),
-            action: { onSubmitAgentPrimary?() }
+            action: {
+                onCommitPendingInput?()
+                onSubmitAgentPrimary?()
+            }
         )
     }
 
     @ViewBuilder
     private var thinkingFooter: some View {
-        let seconds = fixedThinkingElapsed ?? thinkingElapsed
         HStack(spacing: 6) {
             Text(settings.t(.statusOrganizing))
                 .font(.system(size: 12))
                 .foregroundColor(theme.text)
-            Text(verbatim: String(format: "%.1fs", seconds))
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(theme.text2)
+            KnotThinkingElapsedText(
+                startedAt: thinkingStartedAt,
+                fixedElapsed: fixedThinkingElapsed
+            )
         }
 
         Spacer(minLength: 4)
@@ -1118,13 +1204,19 @@ struct KnotPanelShellView: View {
         KnotKeycapActionButton(
             keycap: "↩",
             label: settings.t(.actionNextQuestion),
-            action: { controller.triggerNextGrillingQuestion() }
+            action: {
+                onCommitPendingInput?()
+                controller.triggerNextGrillingQuestion()
+            }
         )
 
         KnotKeycapActionButton(
             keycap: "⌘↩",
             label: settings.t(.actionOrganizeNow),
-            action: { controller.send(.submitAnswers) }
+            action: {
+                onCommitPendingInput?()
+                controller.send(.submitAnswers)
+            }
         )
     }
 
@@ -1283,6 +1375,31 @@ struct KnotPanelShellView: View {
         case .medium: return settings.t(.thinkingModeMedium)
         case .high: return settings.t(.thinkingModeHigh)
         }
+    }
+}
+
+/// Updates the elapsed thinking counter on its own schedule without redrawing the full panel.
+private struct KnotThinkingElapsedText: View {
+    let startedAt: Date
+    let fixedElapsed: Double?
+
+    @Environment(\.knotTheme) private var theme
+
+    var body: some View {
+        if let fixedElapsed {
+            elapsedText(fixedElapsed)
+        } else {
+            TimelineView(.periodic(from: startedAt, by: 0.1)) { context in
+                let seconds = max(0, context.date.timeIntervalSince(startedAt))
+                elapsedText(seconds)
+            }
+        }
+    }
+
+    private func elapsedText(_ seconds: Double) -> some View {
+        Text(verbatim: String(format: "%.1fs", seconds))
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundColor(theme.text2)
     }
 }
 

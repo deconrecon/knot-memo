@@ -164,4 +164,81 @@ struct IndexBuilderTests {
         let agents = try String(contentsOf: builder.agentsFileURL, encoding: .utf8)
         #expect(agents.contains("# Knot Memory Vault Guide"))
     }
+
+    @Test("AGENTS.md with non-UTF-8 content throws instead of overwriting, and unchanged files are not rewritten")
+    func agentsNonUTF8ProtectedAndUnchangedFilesNotRewritten() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+        let builder = IndexBuilder(rootDirectory: root, timeZone: utcPlus8)
+        let store = MemoryStore(rootDirectory: root, now: { makeDate(day: 15, hour: 10) }, timeZone: utcPlus8, randomHex: { "1234" })
+
+        // 1. Non-UTF-8 AGENTS.md must throw and remain untouched
+        let invalidUTF8 = Data([0xFF, 0xFE, 0x80, 0x81])
+        try invalidUTF8.write(to: builder.agentsFileURL, options: .atomic)
+
+        #expect(throws: (any Error).self) {
+            try builder.updateAgentsFile(taxonomy: taxonomy)
+        }
+        #expect(try Data(contentsOf: builder.agentsFileURL) == invalidUTF8)
+
+        // Remove bad file, then build normally and verify unchanged content skips rewriting
+        try FileManager.default.removeItem(at: builder.agentsFileURL)
+        _ = try store.save(
+            draft: MemoryDraft(
+                title: "C# [入门]",
+                category: "研发",
+                body: "测试链接编码与转义",
+                rawInput: "测试"
+            ),
+            taxonomy: taxonomy
+        )
+        let count = try store.rebuildIndex(taxonomy: taxonomy, language: .zhHans)
+        #expect(count == 1)
+
+        // Check updated AGENTS.md copy and INDEX.md link encoding / escaping
+        let agentsText = try String(contentsOf: builder.agentsFileURL, encoding: .utf8)
+        #expect(agentsText.contains("claude-code"))
+        #expect(agentsText.contains("remember"))
+        let indexText = try String(contentsOf: builder.indexFileURL, encoding: .utf8)
+        #expect(indexText.contains(#"[C# \[入门\]](研发/C%23%20%5B入门%5D.md)"#))
+
+        // Set modification dates into the past; rebuilding with identical content must not rewrite
+        let oldModDate = makeDate(day: 1, hour: 0)
+        try FileManager.default.setAttributes([.modificationDate: oldModDate], ofItemAtPath: builder.indexFileURL.path)
+        try FileManager.default.setAttributes([.modificationDate: oldModDate], ofItemAtPath: builder.agentsFileURL.path)
+
+        try builder.rebuildAll(store: store, taxonomy: taxonomy, language: .zhHans)
+
+        let indexMod = try #require(try builder.indexFileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let agentsMod = try #require(try builder.agentsFileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        #expect(abs(indexMod.timeIntervalSince(oldModDate)) < 2.0)
+        #expect(abs(agentsMod.timeIntervalSince(oldModDate)) < 2.0)
+    }
+
+    @Test("AGENTS.md with an orphan begin marker preserves user content across repeated rebuilds")
+    func agentsOrphanBeginMarkerPreservesUserContentAcrossTwoRebuilds() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let builder = IndexBuilder(rootDirectory: root, timeZone: utcPlus8)
+        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
+
+        let userText = "<!-- knot:begin -->\n用户删掉结束标记后写下的重要说明\n"
+        try userText.write(to: builder.agentsFileURL, atomically: true, encoding: .utf8)
+
+        // First rebuild appends a complete managed block
+        try builder.updateAgentsFile(taxonomy: taxonomy)
+        let afterFirst = try String(contentsOf: builder.agentsFileURL, encoding: .utf8)
+        #expect(afterFirst.contains("用户删掉结束标记后写下的重要说明"))
+
+        // Second rebuild (with modified taxonomy) must replace only the paired block, never eating userText
+        var updatedTax = taxonomy
+        try updatedTax.addCategory(name: "归档测试", description: "测试二次重建")
+        try builder.updateAgentsFile(taxonomy: updatedTax)
+        let afterSecond = try String(contentsOf: builder.agentsFileURL, encoding: .utf8)
+        #expect(afterSecond.contains("用户删掉结束标记后写下的重要说明"))
+        #expect(afterSecond.contains("`归档测试/`：测试二次重建"))
+    }
 }

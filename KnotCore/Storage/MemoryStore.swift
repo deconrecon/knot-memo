@@ -34,11 +34,18 @@ public struct StoredMemoryEntry: Equatable, Sendable {
     public let relativePath: String
     public let categoryFolder: String
     public let note: MemoryNote
+    public let frontMatterText: String
 
-    public init(relativePath: String, categoryFolder: String, note: MemoryNote) {
+    public init(
+        relativePath: String,
+        categoryFolder: String,
+        note: MemoryNote,
+        frontMatterText: String = ""
+    ) {
         self.relativePath = relativePath
         self.categoryFolder = categoryFolder
         self.note = note
+        self.frontMatterText = frontMatterText
     }
 }
 
@@ -71,6 +78,7 @@ public struct UpdateMemoryResult: Sendable {
     public let note: MemoryNote
     public let fileURL: URL
     public let relativePath: String
+    public let entry: StoredMemoryEntry
     /// Set when the memory was updated on disk but rebuilding `INDEX.md` failed.
     public let indexError: Error?
 
@@ -80,11 +88,29 @@ public struct UpdateMemoryResult: Sendable {
         note: MemoryNote,
         fileURL: URL,
         relativePath: String,
+        entry: StoredMemoryEntry? = nil,
         indexError: Error? = nil
     ) {
         self.note = note
         self.fileURL = fileURL
         self.relativePath = relativePath
+        if let entry {
+            self.entry = entry
+        } else {
+            let folder = relativePath.split(separator: "/").first.map(String.init) ?? ""
+            var normalized = note
+            if !folder.isEmpty {
+                normalized.category = folder
+            }
+            if normalized.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                normalized.title = fileURL.deletingPathExtension().lastPathComponent
+            }
+            self.entry = StoredMemoryEntry(
+                relativePath: relativePath,
+                categoryFolder: folder,
+                note: normalized
+            )
+        }
         self.indexError = indexError
     }
 }
@@ -120,6 +146,28 @@ public final class MemoryStore: @unchecked Sendable {
         self.now = now
         self.timeZone = timeZone
         self.randomHex = randomHex
+    }
+
+    /// Returns `true` when `rootDirectory` exists on disk and is a directory.
+    public var libraryExists: Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: rootDirectory.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    /// Rebuilds INDEX.md and AGENTS.md while holding the library lock. Returns the number of memories.
+    public func rebuildIndex(taxonomy: Taxonomy, language: ResolvedLanguage = .zhHans) throws -> Int {
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            let entries = try loadAllMemories()
+            let builder = IndexBuilder(
+                rootDirectory: rootDirectory,
+                fileManager: fileManager,
+                timeZone: timeZone
+            )
+            try builder.rebuildAll(entries: entries, taxonomy: taxonomy, language: language)
+            return entries.count
+        }
     }
 
     public static func defaultRandomHex() -> String {
@@ -209,13 +257,11 @@ public final class MemoryStore: @unchecked Sendable {
     }
 
     /// Copies an attachment into `<root>/assets/YYYY-MM/` with collision-safe naming.
+    /// Stages data into a temporary file outside the library lock, then picks a unique filename
+    /// and moves it into place while holding the lock.
     public func importAttachment(from sourceURL: URL, date: Date? = nil) throws -> AttachmentRef {
         let timestamp = date ?? now()
-        let monthFormatter = DateFormatter()
-        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
-        monthFormatter.timeZone = timeZone
-        monthFormatter.dateFormat = "yyyy-MM"
-        let monthFolder = monthFormatter.string(from: timestamp)
+        let monthFolder = Self.monthFolderString(for: timestamp, timeZone: timeZone)
 
         let assetsDir = rootDirectory
             .appendingPathComponent("assets", isDirectory: true)
@@ -230,31 +276,38 @@ public final class MemoryStore: @unchecked Sendable {
         let safeStem = Self.sanitizeTitleForFilename(stemRaw, maxLength: 60)
         let safeExt = Self.sanitizeExtension(ext)
 
-        var targetURL = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: nil)
-        var counter = 2
-        while fileManager.fileExists(atPath: targetURL.path) {
-            targetURL = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: counter)
-            counter += 1
+        let tempURL = assetsDir.appendingPathComponent(".knot-tmp-\(UUID().uuidString)", isDirectory: false)
+        do {
+            try fileManager.copyItem(at: sourceURL, to: tempURL)
+            let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+            let targetURL: URL = try lock.withLock {
+                var candidate = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: nil)
+                var counter = 2
+                while fileManager.fileExists(atPath: candidate.path) {
+                    candidate = makeAttachmentURL(in: assetsDir, stem: safeStem, ext: safeExt, suffix: counter)
+                    counter += 1
+                }
+                try fileManager.moveItem(at: tempURL, to: candidate)
+                return candidate
+            }
+            let relPath = "assets/\(monthFolder)/\(targetURL.lastPathComponent)"
+            return AttachmentRef(relativePath: relPath, originalFilename: originalName)
+        } catch {
+            try? fileManager.removeItem(at: tempURL)
+            throw error
         }
-
-        try fileManager.copyItem(at: sourceURL, to: targetURL)
-        let relPath = "assets/\(monthFolder)/\(targetURL.lastPathComponent)"
-        return AttachmentRef(relativePath: relPath, originalFilename: originalName)
     }
 
     /// Writes raw attachment data (e.g. a pasted image) into `<root>/assets/YYYY-MM/`
     /// named `pasted-YYYYMMDD-HHmmss.<ext>`, appending `-2`, `-3`, ... on collision.
+    /// Writes to a temporary file outside the lock, then moves to a unique name inside the lock.
     public func importAttachment(
         data: Data,
         fileExtension: String,
         date: Date? = nil
     ) throws -> AttachmentRef {
         let timestamp = date ?? now()
-        let monthFormatter = DateFormatter()
-        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
-        monthFormatter.timeZone = timeZone
-        monthFormatter.dateFormat = "yyyy-MM"
-        let monthFolder = monthFormatter.string(from: timestamp)
+        let monthFolder = Self.monthFolderString(for: timestamp, timeZone: timeZone)
 
         let stampFormatter = DateFormatter()
         stampFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -270,17 +323,27 @@ public final class MemoryStore: @unchecked Sendable {
         let stem = "pasted-\(stamp)"
         let safeExt = Self.sanitizeExtension(fileExtension)
 
-        var targetURL = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: nil)
-        var counter = 2
-        while fileManager.fileExists(atPath: targetURL.path) {
-            targetURL = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: counter)
-            counter += 1
+        let tempURL = assetsDir.appendingPathComponent(".knot-tmp-\(UUID().uuidString)", isDirectory: false)
+        do {
+            try data.write(to: tempURL, options: [])
+            let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+            let targetURL: URL = try lock.withLock {
+                var candidate = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: nil)
+                var counter = 2
+                while fileManager.fileExists(atPath: candidate.path) {
+                    candidate = makeAttachmentURL(in: assetsDir, stem: stem, ext: safeExt, suffix: counter)
+                    counter += 1
+                }
+                try fileManager.moveItem(at: tempURL, to: candidate)
+                return candidate
+            }
+            let filename = targetURL.lastPathComponent
+            let relPath = "assets/\(monthFolder)/\(filename)"
+            return AttachmentRef(relativePath: relPath, originalFilename: filename)
+        } catch {
+            try? fileManager.removeItem(at: tempURL)
+            throw error
         }
-
-        try data.write(to: targetURL, options: .atomic)
-        let filename = targetURL.lastPathComponent
-        let relPath = "assets/\(monthFolder)/\(filename)"
-        return AttachmentRef(relativePath: relPath, originalFilename: filename)
     }
 
     /// Deletes attachment files under `<root>/assets/` that are not referenced by any saved Markdown memory.
@@ -307,30 +370,33 @@ public final class MemoryStore: @unchecked Sendable {
         }
         guard !safeCandidates.isEmpty else { return [] }
 
-        let savedMarkdownContents = try loadAllRawMarkdownContents()
-        let canonicalRoot = rootDirectory.standardizedFileURL.path
-        var deleted: [AttachmentRef] = []
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            let scan = collectReferencingMarkdown()
+            let referenceIndex = AttachmentReferenceIndex(
+                contents: scan.contents,
+                hadUnreadable: scan.hadUnreadable
+            )
+            let canonicalRoot = rootDirectory.standardizedFileURL.path
+            var deleted: [AttachmentRef] = []
 
-        for ref in safeCandidates {
-            let encoded = ref.relativePath.replacingOccurrences(of: " ", with: "%20")
-            let isReferenced = savedMarkdownContents.contains { content in
-                content.contains(ref.relativePath) || content.contains(encoded)
-            }
-            guard !isReferenced else { continue }
+            for ref in safeCandidates {
+                guard !referenceIndex.isReferenced(ref.relativePath) else { continue }
 
-            let targetURL = rootDirectory
-                .appendingPathComponent(ref.relativePath, isDirectory: false)
-                .standardizedFileURL
-            guard targetURL.path.hasPrefix(canonicalRoot + "/assets/") else {
-                continue
+                let targetURL = rootDirectory
+                    .appendingPathComponent(ref.relativePath, isDirectory: false)
+                    .standardizedFileURL
+                guard targetURL.path.hasPrefix(canonicalRoot + "/assets/") else {
+                    continue
+                }
+                if fileManager.fileExists(atPath: targetURL.path) {
+                    try fileManager.removeItem(at: targetURL)
+                    deleted.append(ref)
+                }
             }
-            if fileManager.fileExists(atPath: targetURL.path) {
-                try fileManager.removeItem(at: targetURL)
-                deleted.append(ref)
-            }
+
+            return deleted
         }
-
-        return deleted
     }
 
     /// Moves one memory (`<category>/<file>.md`) to the Trash, then any attachments under `assets/`
@@ -356,35 +422,35 @@ public final class MemoryStore: @unchecked Sendable {
             let noteContent = (try? String(contentsOf: noteURL, encoding: .utf8)) ?? ""
             try moveToTrash(noteURL)
 
-            // Attachments are linked as `../assets/YYYY-MM/name.ext` (spaces encoded as %20).
+            // Post-move steps must not throw: the memory itself is already trashed.
             var trashedAttachments: [String] = []
             let candidates = Self.referencedAttachmentPaths(in: noteContent)
             if !candidates.isEmpty {
-                let remainingContents = try loadAllRawMarkdownContents()
+                let scan = collectReferencingMarkdown()
+                let referenceIndex = AttachmentReferenceIndex(
+                    contents: scan.contents,
+                    hadUnreadable: scan.hadUnreadable
+                )
                 let canonicalRoot = rootDirectory.standardizedFileURL.path
                 for path in candidates {
-                    let encoded = path.replacingOccurrences(of: " ", with: "%20")
-                    let stillUsed = remainingContents.contains { $0.contains(path) || $0.contains(encoded) }
-                    guard !stillUsed else { continue }
+                    guard !referenceIndex.isReferenced(path) else { continue }
                     let url = rootDirectory.appendingPathComponent(path, isDirectory: false).standardizedFileURL
                     guard url.path.hasPrefix(canonicalRoot + "/assets/"),
                           fileManager.fileExists(atPath: url.path) else { continue }
-                    try moveToTrash(url)
-                    trashedAttachments.append(path)
+                    do {
+                        try moveToTrash(url)
+                        trashedAttachments.append(path)
+                    } catch {
+                        // Ignore attachment trash failure after the note has already been moved.
+                    }
                 }
             }
 
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
-                timeZone: timeZone
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
             )
-            var capturedIndexError: Error?
-            do {
-                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
-            } catch {
-                capturedIndexError = error
-            }
             return TrashMemoryResult(
                 relativePath: relativePath,
                 trashedAttachmentPaths: trashedAttachments,
@@ -397,7 +463,7 @@ public final class MemoryStore: @unchecked Sendable {
     public func updateMemoryAndRebuildIndex(
         relativePath: String,
         expectedBody: String,
-        newTitle: String,
+        newTitle: String?,
         newBody: String,
         newSummary: String? = nil,
         extendTemporaryExpiry: Bool = false,
@@ -414,18 +480,18 @@ public final class MemoryStore: @unchecked Sendable {
                 throw MemoryTrashError.notFound(relativePath)
             }
 
-            let content = try String(contentsOf: noteURL, encoding: .utf8)
-            let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                ?? Date(timeIntervalSince1970: 0)
-            var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+            let (originalText, decodedNote, fallbackDate) = try readNote(at: noteURL)
+            var note = decodedNote
 
             guard Self.bodiesMatch(note.body, expected: expectedBody) else {
                 throw MemoryUpdateError.changedOnDisk
             }
 
-            let trimmedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedTitle.isEmpty {
-                note.title = trimmedTitle
+            if let newTitle {
+                let trimmedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTitle.isEmpty {
+                    note.title = trimmedTitle
+                }
             }
             note.body = newBody
             if let newSummary {
@@ -442,28 +508,31 @@ public final class MemoryStore: @unchecked Sendable {
                 )
             }
 
-            var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
-            if !markdown.hasSuffix("\n") {
-                markdown += "\n"
-            }
-            try markdown.write(to: noteURL, atomically: true, encoding: .utf8)
-
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
+            let markdown = FrontMatterCodec.applying(
+                note,
+                to: originalText,
+                fallbackDate: fallbackDate,
                 timeZone: timeZone
             )
-            var capturedIndexError: Error?
-            do {
-                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
-            } catch {
-                capturedIndexError = error
-            }
+            try replaceFileContents(at: noteURL, with: markdown)
 
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
+            )
+
+            let entry = makeStoredEntry(
+                relativePath: relativePath,
+                fileURL: noteURL,
+                text: markdown,
+                note: note
+            )
             return UpdateMemoryResult(
                 note: note,
                 fileURL: noteURL,
                 relativePath: relativePath,
+                entry: entry,
                 indexError: capturedIndexError
             )
         }
@@ -485,10 +554,7 @@ public final class MemoryStore: @unchecked Sendable {
             throw MemoryTrashError.notFound(relativePath)
         }
 
-        let content = try String(contentsOf: noteURL, encoding: .utf8)
-        let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-            ?? Date(timeIntervalSince1970: 0)
-        let existingNote = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+        let (_, existingNote, _) = try readNote(at: noteURL)
 
         let today = MemoryTasks.formatDate(now(), timeZone: timeZone)
         let updatedBody = try MemoryTasks.toggling(
@@ -502,7 +568,7 @@ public final class MemoryStore: @unchecked Sendable {
         return try updateMemoryAndRebuildIndex(
             relativePath: relativePath,
             expectedBody: existingNote.body,
-            newTitle: existingNote.title,
+            newTitle: nil,
             newBody: updatedBody,
             extendTemporaryExpiry: true,
             retentionDays: retentionDays,
@@ -530,10 +596,8 @@ public final class MemoryStore: @unchecked Sendable {
                 throw MemoryTrashError.notFound(relativePath)
             }
 
-            let content = try String(contentsOf: noteURL, encoding: .utf8)
-            let fallbackDate = (try? noteURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                ?? Date(timeIntervalSince1970: 0)
-            var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+            let (originalText, decodedNote, fallbackDate) = try readNote(at: noteURL)
+            var note = decodedNote
 
             let timestamp = now()
             note = MemoryImportancePolicy.applying(
@@ -545,40 +609,39 @@ public final class MemoryStore: @unchecked Sendable {
             )
             note.updated = timestamp
 
-            var markdown = FrontMatterCodec.encode(note, timeZone: timeZone)
-            if !markdown.hasSuffix("\n") {
-                markdown += "\n"
-            }
-            try markdown.write(to: noteURL, atomically: true, encoding: .utf8)
-
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
+            let markdown = FrontMatterCodec.applying(
+                note,
+                to: originalText,
+                fallbackDate: fallbackDate,
                 timeZone: timeZone
             )
-            var capturedIndexError: Error?
-            do {
-                try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
-            } catch {
-                capturedIndexError = error
-            }
+            try replaceFileContents(at: noteURL, with: markdown)
 
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
+            )
+
+            let entry = makeStoredEntry(
+                relativePath: relativePath,
+                fileURL: noteURL,
+                text: markdown,
+                note: note
+            )
             return UpdateMemoryResult(
                 note: note,
                 fileURL: noteURL,
                 relativePath: relativePath,
+                entry: entry,
                 indexError: capturedIndexError
             )
         }
     }
 
     private static func bodiesMatch(_ diskBody: String, expected: String) -> Bool {
-        let normalizedDisk = diskBody
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let normalizedExpected = expected
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalizedDisk = FrontMatterCodec.normalizeNewlines(diskBody)
+        let normalizedExpected = FrontMatterCodec.normalizeNewlines(expected)
         if normalizedDisk == normalizedExpected {
             return true
         }
@@ -614,22 +677,98 @@ public final class MemoryStore: @unchecked Sendable {
         return url
     }
 
-    /// `assets/…` paths linked from a memory's Markdown (`](../assets/…)` or `](assets/…)`), decoded.
+    /// `assets/…` paths linked from a memory's Markdown (`](../assets/…)`, `](./assets/…)`, or `](assets/…)`), decoded.
     static func referencedAttachmentPaths(in markdown: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"\]\((?:\.\./)?(assets/[^)\s]+)\)"#) else {
-            return []
+        AttachmentLinks.referencedPaths(in: markdown)
+    }
+
+    /// Reads and decodes a single memory file along with its creation-date fallback.
+    func readNote(at url: URL) throws -> (text: String, note: MemoryNote, fallbackDate: Date) {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate)
+            ?? Date(timeIntervalSince1970: 0)
+        let note = FrontMatterCodec.decode(text, fallbackDate: fallbackDate)
+        return (text: text, note: note, fallbackDate: fallbackDate)
+    }
+
+    /// Replaces the contents of an existing file via a same-directory temporary file and `replaceItemAt`
+    /// so file creation date and Finder metadata are preserved. Writes atomically when target is absent.
+    func replaceFileContents(at url: URL, with text: String) throws {
+        guard fileManager.fileExists(atPath: url.path) else {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return
         }
-        let range = NSRange(markdown.startIndex..<markdown.endIndex, in: markdown)
-        var seen: Set<String> = []
-        var paths: [String] = []
-        for match in regex.matches(in: markdown, range: range) {
-            guard let r = Range(match.range(at: 1), in: markdown) else { continue }
-            let raw = String(markdown[r])
-            let decoded = raw.removingPercentEncoding ?? raw.replacingOccurrences(of: "%20", with: " ")
-            guard !decoded.contains(".."), seen.insert(decoded).inserted else { continue }
-            paths.append(decoded)
+
+        let dir = url.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".knot-tmp-\(UUID().uuidString)", isDirectory: false)
+        do {
+            try text.write(to: tempURL, atomically: false, encoding: .utf8)
+            _ = try fileManager.replaceItemAt(url, withItemAt: tempURL)
+        } catch {
+            try? fileManager.removeItem(at: tempURL)
+            throw error
         }
-        return paths
+    }
+
+    /// Rebuilds `INDEX.md` and `AGENTS.md` (caller must already hold `KnotFileLock`), returning any error.
+    func rebuildIndexCapturingError(
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage,
+        indexBuilder: IndexBuilder?
+    ) -> Error? {
+        let builder = indexBuilder ?? IndexBuilder(
+            rootDirectory: rootDirectory,
+            fileManager: fileManager,
+            timeZone: timeZone
+        )
+        do {
+            try builder.rebuildAll(store: self, taxonomy: taxonomy, language: language)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    /// Conservative lookup for whether an `assets/…` path is still referenced by any remaining memory.
+    struct AttachmentReferenceIndex {
+        private let rawContents: [String]
+        private let normalizedTargetsLower: Set<String>
+        private let hadUnreadable: Bool
+
+        init(contents: [String], hadUnreadable: Bool = false) {
+            self.rawContents = contents
+            self.hadUnreadable = hadUnreadable
+            if hadUnreadable {
+                self.normalizedTargetsLower = []
+            } else {
+                var targets: Set<String> = []
+                for content in contents {
+                    for target in AttachmentLinks.allNormalizedLinkTargets(in: content) {
+                        targets.insert(target.lowercased())
+                    }
+                }
+                self.normalizedTargetsLower = targets
+            }
+        }
+
+        func isReferenced(_ path: String) -> Bool {
+            if hadUnreadable {
+                return true
+            }
+            let pathLower = path.lowercased()
+            for target in normalizedTargetsLower {
+                if pathLower == target || pathLower.hasSuffix("/" + target) {
+                    return true
+                }
+            }
+            let spaceEncoded = path.replacingOccurrences(of: " ", with: "%20")
+            let fullEncoded = AttachmentLinks.encodePath(path)
+            return rawContents.contains { content in
+                content.contains(path)
+                    || (spaceEncoded != path && content.contains(spaceEncoded))
+                    || (fullEncoded != path && fullEncoded != spaceEncoded && content.contains(fullEncoded))
+            }
+        }
     }
 
     private struct PlannedSaveTarget {
@@ -757,21 +896,11 @@ public final class MemoryStore: @unchecked Sendable {
                 includeRawRecord: includeRawRecord,
                 retentionDays: retentionDays
             )
-            let builder = indexBuilder ?? IndexBuilder(
-                rootDirectory: rootDirectory,
-                fileManager: fileManager,
-                timeZone: timeZone
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
             )
-            var capturedIndexError: Error?
-            do {
-                try builder.rebuildAll(
-                    store: self,
-                    taxonomy: taxonomy,
-                    language: language
-                )
-            } catch {
-                capturedIndexError = error
-            }
             return SaveAndReindexResult(saved: saved, indexError: capturedIndexError)
         }
     }
@@ -810,23 +939,30 @@ public final class MemoryStore: @unchecked Sendable {
 
                 let fallbackDate = (try? fileURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
                     ?? Date(timeIntervalSince1970: 0)
-                var note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
-                if note.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    note.category = folderName
-                }
-                if note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    note.title = fileURL.deletingPathExtension().lastPathComponent
-                }
+                let note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
                 let relPath = "\(folderName)/\(fileURL.lastPathComponent)"
-                entries.append(StoredMemoryEntry(
+                entries.append(makeStoredEntry(
                     relativePath: relPath,
-                    categoryFolder: folderName,
+                    fileURL: fileURL,
+                    text: content,
                     note: note
                 ))
             }
         }
 
         return entries
+    }
+
+    /// Loads a single memory by relative path (`<category>/<file>.md`), following the same
+    /// category/title normalization rules as `loadAllMemories()`.
+    public func loadMemory(relativePath: String) throws -> StoredMemoryEntry {
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+        guard fileManager.fileExists(atPath: noteURL.path) else {
+            throw MemoryTrashError.notFound(relativePath)
+        }
+        let (text, note, _) = try readNote(at: noteURL)
+        let normalizedRel = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return makeStoredEntry(relativePath: normalizedRel, fileURL: noteURL, text: text, note: note)
     }
 
     /// Returns up to `limit` most frequently used tags across existing memories.
@@ -854,39 +990,100 @@ public final class MemoryStore: @unchecked Sendable {
 
     // MARK: - Internal / Private Helpers
 
-    func loadAllRawMarkdownContents() throws -> [String] {
+    func makeStoredEntry(
+        relativePath: String,
+        fileURL: URL,
+        text: String,
+        note: MemoryNote
+    ) -> StoredMemoryEntry {
+        let folderName = relativePath.split(separator: "/").first.map(String.init) ?? ""
+        var normalized = note
+        if !folderName.isEmpty {
+            normalized.category = folderName
+        }
+        if normalized.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            normalized.title = fileURL.deletingPathExtension().lastPathComponent
+        }
+        let fmText = FrontMatterCodec.frontMatterText(of: text) ?? ""
+        return StoredMemoryEntry(
+            relativePath: relativePath,
+            categoryFolder: folderName,
+            note: normalized,
+            frontMatterText: fmText
+        )
+    }
+
+    /// Recursively collects Markdown contents across the vault for attachment reference scanning.
+    /// Skips hidden files/folders, root-level `assets/`, and root-level `INDEX.md`.
+    /// Sets `hadUnreadable = true` if any directory cannot be enumerated or any `.md` file cannot be read.
+    func collectReferencingMarkdown() -> (contents: [String], hadUnreadable: Bool) {
         guard fileManager.fileExists(atPath: rootDirectory.path) else {
-            return []
+            return ([], false)
         }
 
-        let topLevel = try fileManager.contentsOfDirectory(
-            at: rootDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )
-
         var contents: [String] = []
-        for dirURL in topLevel {
-            let folderName = dirURL.lastPathComponent
-            if folderName.hasPrefix(".") || folderName.lowercased() == "assets" {
-                continue
+        var hadUnreadable = false
+
+        func scan(directory: URL, isRoot: Bool) {
+            let items: [URL]
+            do {
+                items = try fileManager.contentsOfDirectory(
+                    at: directory,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                hadUnreadable = true
+                return
             }
-            let values = try? dirURL.resourceValues(forKeys: [.isDirectoryKey])
-            guard values?.isDirectory == true else { continue }
 
-            let files = (try? fileManager.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            )) ?? []
+            for itemURL in items {
+                let name = itemURL.lastPathComponent
+                if name.hasPrefix(".") {
+                    continue
+                }
 
-            for fileURL in files where fileURL.pathExtension.lowercased() == "md" {
-                if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
+                let values: URLResourceValues
+                do {
+                    values = try itemURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+                } catch {
+                    hadUnreadable = true
+                    continue
+                }
+
+                if values.isDirectory == true {
+                    if isRoot && name.lowercased() == "assets" {
+                        continue
+                    }
+                    if values.isSymbolicLink == true {
+                        continue
+                    }
+                    scan(directory: itemURL, isRoot: false)
+                    continue
+                }
+
+                guard itemURL.pathExtension.lowercased() == "md" else {
+                    continue
+                }
+                if isRoot && name == "INDEX.md" {
+                    continue
+                }
+
+                do {
+                    let text = try String(contentsOf: itemURL, encoding: .utf8)
                     contents.append(text)
+                } catch {
+                    hadUnreadable = true
                 }
             }
         }
-        return contents
+
+        scan(directory: rootDirectory, isRoot: true)
+        return (contents, hadUnreadable)
+    }
+
+    private static func monthFolderString(for date: Date, timeZone: TimeZone) -> String {
+        String(FrontMatterCodec.formatLocalDate(date, timeZone: timeZone).prefix(7))
     }
 
     private func renderBody(
@@ -903,11 +1100,12 @@ public final class MemoryStore: @unchecked Sendable {
 
         if !draft.attachments.isEmpty {
             let links = draft.attachments.map { ref -> String in
-                let encodedPath = ref.relativePath.replacingOccurrences(of: " ", with: "%20")
+                let encodedPath = AttachmentLinks.encodePath(ref.relativePath)
+                let safeName = AttachmentLinks.escapeLinkText(ref.originalFilename)
                 if ref.isImage {
-                    return "![\(ref.originalFilename)](../\(encodedPath))"
+                    return "![\(safeName)](../\(encodedPath))"
                 }
-                return "[\(ref.originalFilename)](../\(encodedPath))"
+                return "[\(safeName)](../\(encodedPath))"
             }
             sections.append(links.joined(separator: "\n"))
         }

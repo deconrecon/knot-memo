@@ -1,6 +1,30 @@
 import Foundation
 import KnotMCPCore
 
+private actor StdoutWriter {
+    private let stdout = FileHandle.standardOutput
+    private let stderr = FileHandle.standardError
+    private var writeFailed = false
+
+    func writeLine(_ response: String) {
+        guard !writeFailed else { return }
+        let singleLine = response
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        guard let outData = (singleLine + "\n").data(using: .utf8) else {
+            return
+        }
+        do {
+            try stdout.write(contentsOf: outData)
+        } catch {
+            writeFailed = true
+            if let data = "knot-mcp: failed to write response: \(error.localizedDescription)\n".data(using: .utf8) {
+                try? stderr.write(contentsOf: data)
+            }
+        }
+    }
+}
+
 @main
 struct KnotMCPMain {
     static func main() async {
@@ -8,34 +32,19 @@ struct KnotMCPMain {
         let environment = KnotMCPEnvironment(cliRootPath: cliArgs.rootPath)
         let executor = KnotMCPToolExecutor(environment: environment)
         let server = KnotMCPServer(toolExecutor: executor)
+        let writer = StdoutWriter()
 
-        let stdout = FileHandle.standardOutput
-        let stderr = FileHandle.standardError
-
-        while let line = readLine(strippingNewline: true) {
-            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                continue
-            }
-
-            if let response = await server.handleRequestString(line) {
-                let singleLine = response
-                    .replacingOccurrences(of: "\r\n", with: " ")
-                    .replacingOccurrences(of: "\n", with: " ")
-                if let outData = (singleLine + "\n").data(using: .utf8) {
-                    do {
-                        try stdout.write(contentsOf: outData)
-                    } catch {
-                        logStderr("knot-mcp: failed to write response: \(error.localizedDescription)\n", to: stderr)
-                        break
+        await withDiscardingTaskGroup { group in
+            while let line = readLine(strippingNewline: true) {
+                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+                group.addTask {
+                    if let response = await server.handleRequestString(line) {
+                        await writer.writeLine(response)
                     }
                 }
             }
-        }
-    }
-
-    private static func logStderr(_ message: String, to handle: FileHandle) {
-        if let data = message.data(using: .utf8) {
-            try? handle.write(contentsOf: data)
         }
     }
 }

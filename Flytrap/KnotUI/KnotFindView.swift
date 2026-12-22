@@ -3,6 +3,10 @@ import Foundation
 import KnotCore
 import SwiftUI
 
+private final class KnotFindHoverTracker {
+    var relativePath: String?
+}
+
 /// Main view for Knot's "Find" mode (680pt wide): search input row, category filter row,
 /// and either a two-column list/preview split or a compact empty/action state.
 struct KnotFindView: View {
@@ -19,17 +23,33 @@ struct KnotFindView: View {
     @Environment(\.knotTheme) private var theme
     @State private var isComposingSearchIME: Bool = false
     @State private var showSlowLoadingHint: Bool = false
-    @State private var hoveredRowIndex: Int? = nil // KNOT-HOOK
+    @State private var hoverTracker = KnotFindHoverTracker() // KNOT-HOOK
     @State private var editBodyLayoutRevision: Int = 0 // KNOT-HOOK
     @State private var supplementInputLayoutRevision: Int = 0 // KNOT-HOOK
 
-    private static let shortDateFormatter: DateFormatter = {
+    private static let fullDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
-        formatter.dateFormat = "MM-dd"
+        formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
+
+    private static let listImageRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"!\[[^\]]*\]\([^)]*\)"#,
+        options: []
+    )
+
+    private static let listLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[([^\]]*)\]\([^)]*\)"#,
+        options: []
+    )
+
+    private static let listWhitespaceRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\s+"#,
+        options: []
+    )
 
     var body: some View {
         VStack(spacing: 0) {
@@ -260,7 +280,7 @@ struct KnotFindView: View {
         let terms = findController.queryTerms
         return ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 2) {
+                LazyVStack(spacing: 2) {
                     ForEach(Array(findController.results.enumerated()), id: \.element.relativePath) { index, result in
                         resultRow(
                             result: result,
@@ -284,8 +304,8 @@ struct KnotFindView: View {
         // KNOT-HOOK: select the hovered row immediately when right-clicking to open its context menu
         .background(
             KnotRightClickMonitor(isEnabled: !findController.isBusyWithNote) {
-                if let hovered = hoveredRowIndex {
-                    findController.select(index: hovered)
+                if let hoveredPath = hoverTracker.relativePath {
+                    findController.select(relativePath: hoveredPath)
                 }
             }
         )
@@ -320,7 +340,7 @@ struct KnotFindView: View {
                 }
                 return settings.tf(.findExpiresInDays, remainingDays)
             }
-            return Self.shortDateFormatter.string(from: result.created)
+            return formattedMemoryDate(result.created)
         }()
 
         let titleAttributed: AttributedString = {
@@ -404,35 +424,31 @@ struct KnotFindView: View {
         .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
-                hoveredRowIndex = index
-            } else if hoveredRowIndex == index {
-                hoveredRowIndex = nil
+                hoverTracker.relativePath = result.relativePath
+            } else if hoverTracker.relativePath == result.relativePath {
+                hoverTracker.relativePath = nil
             }
         }
         .onTapGesture {
-            findController.select(index: index)
+            findController.select(relativePath: result.relativePath)
             if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
-                findController.openSelected()
+                findController.open(relativePath: result.relativePath)
             }
         }
         // KNOT-HOOK: row context menu (Open, Reveal in Finder, Edit, Supplement, Importance, Copy body, Copy path, Archive, Move to Trash...)
         .contextMenu {
             Button(settings.t(.findActionOpen)) {
-                findController.select(index: index)
-                findController.openSelected()
+                findController.open(relativePath: result.relativePath)
             }
             Button(settings.t(.actionRevealInFinder)) {
-                findController.select(index: index)
                 findController.revealInFinder(relativePath: result.relativePath)
             }
             .disabled(findController.isBusyWithNote)
             Button(settings.t(.findActionEdit)) {
-                findController.select(index: index)
-                findController.beginEditingSelected()
+                findController.beginEditing(relativePath: result.relativePath)
             }
             Button(settings.t(.findActionSupplementEllipsis)) {
-                findController.select(index: index)
-                findController.beginSupplementSelected()
+                findController.beginSupplement(relativePath: result.relativePath)
             }
             Menu(settings.t(.findActionImportance)) {
                 let currentImportance = findController.entry(for: result.relativePath)?.note.importance ?? result.importance
@@ -443,7 +459,7 @@ struct KnotFindView: View {
                             get: { currentImportance == level },
                             set: { isOn in
                                 guard isOn || currentImportance != level else { return }
-                                findController.select(index: index)
+                                findController.select(relativePath: result.relativePath)
                                 findController.setImportance(level, for: result.relativePath)
                             }
                         )
@@ -452,21 +468,17 @@ struct KnotFindView: View {
             }
             .disabled(findController.isBusyWithNote)
             Button(settings.t(.findActionCopyBody)) {
-                findController.select(index: index)
-                findController.copySelectedBody()
+                findController.copyBody(relativePath: result.relativePath)
             }
             Button(settings.t(.findActionCopyPath)) {
-                findController.select(index: index)
-                findController.copySelectedPath()
+                findController.copyPath(relativePath: result.relativePath)
             }
             Divider()
             Button(settings.t(.findActionArchive)) {
-                findController.select(index: index)
                 findController.archive(relativePath: result.relativePath)
             }
             .disabled(findController.isBusyWithNote)
             Button(role: .destructive) {
-                findController.select(index: index)
                 findController.beginDeleteConfirmation(for: result.relativePath)
             } label: {
                 Text(settings.t(.findActionMoveToTrashEllipsis))
@@ -535,6 +547,7 @@ struct KnotFindView: View {
 
     // KNOT-HOOK: inline Markdown editor replacing preview pane when editing
     private func editorColumn(editState: KnotFindController.EditState) -> some View {
+        let isSaving = editState.isSaving
         let titleBinding = Binding<String>(
             get: { findController.editState?.title ?? editState.title },
             set: { findController.updateEditTitle($0) }
@@ -550,6 +563,8 @@ struct KnotFindView: View {
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundColor(theme.text)
                 .tint(theme.accent)
+                .disabled(isSaving)
+                .opacity(isSaving ? 0.55 : 1.0)
 
             Rectangle()
                 .fill(theme.line)
@@ -569,9 +584,13 @@ struct KnotFindView: View {
                 placeholderColor: theme.text2NS,
                 layoutRevision: editBodyLayoutRevision,
                 onLayoutInvalidated: { editBodyLayoutRevision &+= 1 },
-                startsAtTop: true
+                startsAtTop: true,
+                isEditable: !isSaving
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .opacity(isSaving ? 0.55 : 1.0)
+            .disabled(isSaving)
+            .allowsHitTesting(!isSaving)
         }
         .padding(.top, 18)
         .padding(.horizontal, 24)
@@ -585,7 +604,7 @@ struct KnotFindView: View {
     private var previewColumn: some View {
         if let entry = findController.selectedEntry {
             let note = entry.note
-            let dateStr = Self.shortDateFormatter.string(from: note.created)
+            let dateStr = formattedMemoryDate(note.created)
             let metaLine = buildMetadataLine(note: note, formattedDate: dateStr)
 
             ScrollView {
@@ -647,16 +666,17 @@ struct KnotFindView: View {
             get: { findController.supplementState?.input ?? supplementState.input },
             set: { findController.updateSupplementInput($0) }
         )
-        let entry = findController.entry(for: supplementState.relativePath) ?? findController.selectedEntry
+        let entry = findController.entry(for: supplementState.relativePath)
+        let previewRootURL = supplementState.rootURL ?? settings.rootDirectoryURL
 
         return VStack(alignment: .leading, spacing: 0) {
-            if let entry {
-                let note = entry.note
-                let dateStr = Self.shortDateFormatter.string(from: note.created)
-                let metaLine = buildMetadataLine(note: note, formattedDate: dateStr)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let entry {
+                        let note = entry.note
+                        let dateStr = formattedMemoryDate(note.created)
+                        let metaLine = buildMetadataLine(note: note, formattedDate: dateStr)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
                         Text(note.title)
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundColor(theme.text)
@@ -672,20 +692,31 @@ struct KnotFindView: View {
 
                         KnotMarkdownPreviewView(
                             markdown: note.body,
-                            rootDirectoryURL: settings.rootDirectoryURL,
+                            rootDirectoryURL: previewRootURL,
+                            todayString: findController.effectiveTodayString,
+                            onToggleTask: nil
+                        )
+                        .padding(.top, 16)
+                    } else {
+                        Text(supplementState.originalTitle)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        KnotMarkdownPreviewView(
+                            markdown: supplementState.originalBody,
+                            rootDirectoryURL: previewRootURL,
                             todayString: findController.effectiveTodayString,
                             onToggleTask: nil
                         )
                         .padding(.top, 16)
                     }
-                    .padding(.vertical, 20)
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Spacer(minLength: 0)
+                .padding(.vertical, 20)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Rectangle()
                 .fill(theme.line)
@@ -715,6 +746,15 @@ struct KnotFindView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(KnotEditFocusAnchor(focusSignal: findController.supplementFocusSignal))
         .id("supplement-\(supplementState.relativePath)")
+    }
+
+    private func formattedMemoryDate(_ date: Date) -> String {
+        let fullDate = Self.fullDateFormatter.string(from: date)
+        let today = findController.effectiveTodayString
+        if fullDate.prefix(4) == today.prefix(4), fullDate.count == 10 {
+            return String(fullDate.dropFirst(5))
+        }
+        return fullDate
     }
 
     private func importanceMenuTitle(for importance: MemoryImportance) -> String {
@@ -898,10 +938,20 @@ struct KnotFindView: View {
         for marker in ["**", "__", "`", "~~"] {
             text = text.replacingOccurrences(of: marker, with: "")
         }
-        text = text.replacingOccurrences(of: #"!\[[^\]]*\]\([^)]*\)"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        text = replacingRegex(listImageRegex, in: text, withTemplate: "")
+        text = replacingRegex(listLinkRegex, in: text, withTemplate: "$1")
+        text = replacingRegex(listWhitespaceRegex, in: text, withTemplate: " ")
         return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func replacingRegex(
+        _ regex: NSRegularExpression?,
+        in text: String,
+        withTemplate template: String
+    ) -> String {
+        guard let regex else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 
     private static func firstHitOffset(in text: String, terms: [String]) -> Int? {
@@ -1119,13 +1169,13 @@ private struct KnotMarkdownPreviewView: View {
     @Environment(\.knotTheme) private var theme
 
     private enum Block: Identifiable {
-        case heading(id: Int, text: String)
+        case heading(id: Int, text: AttributedString)
         case rawRecordHeading(id: Int, text: String)
-        case paragraph(id: Int, text: String)
-        case taskItem(id: Int, task: MemoryTask, indentLevel: Int) // KNOT-HOOK
-        case listItem(id: Int, marker: String, text: String, indentLevel: Int)
-        case indentedLine(id: Int, text: String, indentLevel: Int)
-        case blockquote(id: Int, text: String)
+        case paragraph(id: Int, text: AttributedString)
+        case taskItem(id: Int, task: MemoryTask, attributedText: AttributedString, indentLevel: Int) // KNOT-HOOK
+        case listItem(id: Int, marker: String, text: AttributedString, indentLevel: Int)
+        case indentedLine(id: Int, text: AttributedString, indentLevel: Int)
+        case blockquote(id: Int, text: AttributedString)
         case codeBlock(id: Int, code: String)
 
         var id: Int {
@@ -1133,7 +1183,7 @@ private struct KnotMarkdownPreviewView: View {
             case .heading(let id, _),
                  .rawRecordHeading(let id, _),
                  .paragraph(let id, _),
-                 .taskItem(let id, _, _),
+                 .taskItem(let id, _, _, _),
                  .listItem(let id, _, _, _),
                  .indentedLine(let id, _, _),
                  .blockquote(let id, _),
@@ -1147,10 +1197,30 @@ private struct KnotMarkdownPreviewView: View {
         let mainBlocks: [Block]
         let imageRelativePaths: [String]
         let rawRecordBlocks: [Block]
+        let postRawRecordBlocks: [Block]
+    }
+
+    @MainActor
+    private static var parseCache: [(markdown: String, document: ParsedDocument)] = []
+    private static let parseCacheLimit = 8
+
+    @MainActor
+    private static func cachedParse(_ rawMarkdown: String) -> ParsedDocument {
+        if let existingIndex = parseCache.firstIndex(where: { $0.markdown == rawMarkdown }) {
+            let entry = parseCache.remove(at: existingIndex)
+            parseCache.append(entry)
+            return entry.document
+        }
+        let document = parse(rawMarkdown)
+        parseCache.append((markdown: rawMarkdown, document: document))
+        if parseCache.count > parseCacheLimit {
+            parseCache.removeFirst(parseCache.count - parseCacheLimit)
+        }
+        return document
     }
 
     var body: some View {
-        let doc = Self.parse(markdown)
+        let doc = Self.cachedParse(markdown)
         VStack(alignment: .leading, spacing: 8) {
             ForEach(doc.mainBlocks) { block in
                 blockView(block)
@@ -1169,15 +1239,27 @@ private struct KnotMarkdownPreviewView: View {
                 }
                 .padding(.top, (doc.mainBlocks.isEmpty && doc.imageRelativePaths.isEmpty) ? 0 : 10)
             }
+
+            if !doc.postRawRecordBlocks.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(doc.postRawRecordBlocks) { block in
+                        blockView(block)
+                    }
+                }
+                .padding(.top, 10)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            handleOpenURL(url)
+        })
     }
 
     @ViewBuilder
     private func blockView(_ block: Block) -> some View {
         switch block {
         case .heading(_, let text):
-            Text(inlineMarkdown(text))
+            Text(text)
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundColor(theme.text)
                 .lineSpacing(5.5)
@@ -1191,14 +1273,14 @@ private struct KnotMarkdownPreviewView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
         case .paragraph(_, let text):
-            Text(inlineMarkdown(text))
+            Text(text)
                 .font(.system(size: 14))
                 .foregroundColor(theme.text)
                 .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
 
         // KNOT-HOOK: interactive Markdown task checkbox with optional due-date chip (done date hidden)
-        case .taskItem(_, let task, let indentLevel):
+        case .taskItem(_, let task, let attributedText, let indentLevel):
             HStack(alignment: .top, spacing: 7) {
                 Button(action: {
                     onToggleTask?(task)
@@ -1213,7 +1295,7 @@ private struct KnotMarkdownPreviewView: View {
                 .disabled(onToggleTask == nil)
 
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(inlineMarkdown(task.text))
+                    Text(attributedText)
                         .font(.system(size: 14))
                         .strikethrough(task.isDone, color: theme.text2)
                         .foregroundColor(task.isDone ? theme.text2 : theme.text)
@@ -1245,7 +1327,7 @@ private struct KnotMarkdownPreviewView: View {
                 Text(verbatim: marker)
                     .font(.system(size: 14))
                     .foregroundColor(theme.text2)
-                Text(inlineMarkdown(text))
+                Text(text)
                     .font(.system(size: 14))
                     .foregroundColor(theme.text)
                     .lineSpacing(5.5)
@@ -1254,7 +1336,7 @@ private struct KnotMarkdownPreviewView: View {
             .padding(.leading, CGFloat(indentLevel) * 14 + 2)
 
         case .indentedLine(_, let text, let indentLevel):
-            Text(inlineMarkdown(text))
+            Text(text)
                 .font(.system(size: 14))
                 .foregroundColor(theme.text)
                 .lineSpacing(5.5)
@@ -1266,7 +1348,7 @@ private struct KnotMarkdownPreviewView: View {
                 Rectangle()
                     .fill(theme.line)
                     .frame(width: 2)
-                Text(inlineMarkdown(text))
+                Text(text)
                     .font(.system(size: 14))
                     .foregroundColor(theme.text2)
                     .lineSpacing(5.5)
@@ -1287,6 +1369,40 @@ private struct KnotMarkdownPreviewView: View {
                         .fill(theme.chipBg)
                 )
         }
+    }
+
+    private func handleOpenURL(_ url: URL) -> OpenURLAction.Result {
+        guard url.scheme == nil || url.scheme?.isEmpty == true else {
+            return .systemAction
+        }
+        guard let rootURL = rootDirectoryURL else {
+            return .discarded
+        }
+        var relative = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if relative.hasPrefix("../") {
+            relative.removeFirst(3)
+        } else if relative.hasPrefix("./") {
+            relative.removeFirst(2)
+        }
+        let decoded = AttachmentLinks.decodePath(relative)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decoded.isEmpty, !decoded.hasPrefix("/") else {
+            return .discarded
+        }
+        let standardizedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = standardizedRoot
+            .appendingPathComponent(decoded, isDirectory: false)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let rootPath = standardizedRoot.path.hasSuffix("/")
+            ? standardizedRoot.path
+            : standardizedRoot.path + "/"
+        guard candidate.path.hasPrefix(rootPath),
+              FileManager.default.fileExists(atPath: candidate.path) else {
+            return .discarded
+        }
+        NSWorkspace.shared.open(candidate)
+        return .handled
     }
 
     private func imageThumbnailsRow(paths: [String]) -> some View {
@@ -1345,7 +1461,7 @@ private struct KnotMarkdownPreviewView: View {
         return theme.text2
     }
 
-    private func inlineMarkdown(_ text: String) -> AttributedString {
+    private static func inlineMarkdown(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
@@ -1357,20 +1473,10 @@ private struct KnotMarkdownPreviewView: View {
 
     // MARK: - Markdown Block Parser
 
-    private static let assetImageRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"!\[[^\]]*\]\(\s*(?:\.\./|\./)?(assets/[^)]+?)\s*\)"#,
-        options: []
-    )
-
     private static let orderedListRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"^(\s*)(\d+\.)\s+(.*)$"#,
         options: []
     )
-
-    private static let rawRecordHeadings: Set<String> = [
-        L10n.noteRawRecordHeading.text(.zhHans),
-        L10n.noteRawRecordHeading.text(.en),
-    ]
 
     private static func parse(_ rawMarkdown: String) -> ParsedDocument {
         let normalized = rawMarkdown
@@ -1386,21 +1492,32 @@ private struct KnotMarkdownPreviewView: View {
             tasksByLine[task.lineIndex] = task
         }
 
+        enum SectionRegion {
+            case main
+            case rawRecord
+            case postRawRecord
+        }
+
         var mainBlocks: [Block] = []
         var rawRecordBlocks: [Block] = []
+        var postRawRecordBlocks: [Block] = []
         var imagePaths: [String] = []
         var seenImages: Set<String> = []
-        var inRawRecord = false
+        var region: SectionRegion = .main
+        var fenceTracker = MarkdownFenceTracker()
         var inCodeFence = false
         var codeLines: [String] = []
         var paragraphBuffer: [String] = []
         var nextID = 0
 
         func appendBlock(_ block: Block) {
-            if inRawRecord {
-                rawRecordBlocks.append(block)
-            } else {
+            switch region {
+            case .main:
                 mainBlocks.append(block)
+            case .rawRecord:
+                rawRecordBlocks.append(block)
+            case .postRawRecord:
+                postRawRecordBlocks.append(block)
             }
         }
 
@@ -1408,13 +1525,13 @@ private struct KnotMarkdownPreviewView: View {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n")
             paragraphBuffer.removeAll()
-            appendBlock(.paragraph(id: nextID, text: joined))
+            appendBlock(.paragraph(id: nextID, text: inlineMarkdown(joined)))
             nextID += 1
         }
 
         for (lineIndex, rawLine) in lines.enumerated() {
-            let trimmedFence = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmedFence.hasPrefix("```") {
+            switch fenceTracker.consume(rawLine) {
+            case .fenceDelimiter:
                 flushParagraph()
                 if inCodeFence {
                     appendBlock(.codeBlock(id: nextID, code: codeLines.joined(separator: "\n")))
@@ -1425,11 +1542,11 @@ private struct KnotMarkdownPreviewView: View {
                     inCodeFence = true
                 }
                 continue
-            }
-
-            if inCodeFence {
+            case .code:
                 codeLines.append(rawLine)
                 continue
+            case .text:
+                break
             }
 
             // Extract `![](assets/...)` or `![](../assets/...)` image links
@@ -1440,10 +1557,15 @@ private struct KnotMarkdownPreviewView: View {
             }
 
             // KNOT-HOOK: interactive task items outside code blocks and raw record section
-            if !inRawRecord, let task = tasksByLine[lineIndex] {
+            if region != .rawRecord, let task = tasksByLine[lineIndex] {
                 flushParagraph()
                 let indentLevel = countLeadingSpaces(rawLine) / 2
-                appendBlock(.taskItem(id: nextID, task: task, indentLevel: indentLevel))
+                appendBlock(.taskItem(
+                    id: nextID,
+                    task: task,
+                    attributedText: inlineMarkdown(task.text),
+                    indentLevel: indentLevel
+                ))
                 nextID += 1
                 continue
             }
@@ -1455,13 +1577,16 @@ private struct KnotMarkdownPreviewView: View {
             }
 
             // Headings (`#`..`######` followed by space)
-            if let headingTitle = parseHeading(trimmed) {
+            if let heading = parseHeading(trimmed) {
                 flushParagraph()
-                if rawRecordHeadings.contains(headingTitle) {
-                    inRawRecord = true
-                    appendBlock(.rawRecordHeading(id: nextID, text: headingTitle))
+                if MemoryTasks.isRawRecordHeading(trimmed) {
+                    region = .rawRecord
+                    appendBlock(.rawRecordHeading(id: nextID, text: heading.title))
                 } else {
-                    appendBlock(.heading(id: nextID, text: headingTitle))
+                    if region == .rawRecord && heading.level <= 2 {
+                        region = .postRawRecord
+                    }
+                    appendBlock(.heading(id: nextID, text: inlineMarkdown(heading.title)))
                 }
                 nextID += 1
                 continue
@@ -1474,7 +1599,7 @@ private struct KnotMarkdownPreviewView: View {
                 if content.hasPrefix(" ") {
                     content.removeFirst()
                 }
-                appendBlock(.blockquote(id: nextID, text: content))
+                appendBlock(.blockquote(id: nextID, text: inlineMarkdown(content)))
                 nextID += 1
                 continue
             }
@@ -1482,7 +1607,12 @@ private struct KnotMarkdownPreviewView: View {
             // Unordered lists (`- `, `* `, `+ `)
             if let (indentLevel, itemText) = parseUnorderedList(lineWithoutImages) {
                 flushParagraph()
-                appendBlock(.listItem(id: nextID, marker: "•", text: itemText, indentLevel: indentLevel))
+                appendBlock(.listItem(
+                    id: nextID,
+                    marker: "•",
+                    text: inlineMarkdown(itemText),
+                    indentLevel: indentLevel
+                ))
                 nextID += 1
                 continue
             }
@@ -1490,7 +1620,12 @@ private struct KnotMarkdownPreviewView: View {
             // Ordered lists (`1. `, `2. `, ...)
             if let (indentLevel, marker, itemText) = parseOrderedList(lineWithoutImages) {
                 flushParagraph()
-                appendBlock(.listItem(id: nextID, marker: marker, text: itemText, indentLevel: indentLevel))
+                appendBlock(.listItem(
+                    id: nextID,
+                    marker: marker,
+                    text: inlineMarkdown(itemText),
+                    indentLevel: indentLevel
+                ))
                 nextID += 1
                 continue
             }
@@ -1499,7 +1634,11 @@ private struct KnotMarkdownPreviewView: View {
             let leadingSpaces = countLeadingSpaces(lineWithoutImages)
             if leadingSpaces >= 2 {
                 flushParagraph()
-                appendBlock(.indentedLine(id: nextID, text: trimmed, indentLevel: leadingSpaces / 2))
+                appendBlock(.indentedLine(
+                    id: nextID,
+                    text: inlineMarkdown(trimmed),
+                    indentLevel: leadingSpaces / 2
+                ))
                 nextID += 1
                 continue
             }
@@ -1515,39 +1654,35 @@ private struct KnotMarkdownPreviewView: View {
         return ParsedDocument(
             mainBlocks: mainBlocks,
             imageRelativePaths: imagePaths,
-            rawRecordBlocks: rawRecordBlocks
+            rawRecordBlocks: rawRecordBlocks,
+            postRawRecordBlocks: postRawRecordBlocks
         )
     }
 
     private static func extractAssetImages(from line: String) -> (String, [String]) {
-        guard let regex = assetImageRegex else { return (line, []) }
-        let nsLine = line as NSString
-        let fullRange = NSRange(location: 0, length: nsLine.length)
-        let matches = regex.matches(in: line, options: [], range: fullRange)
-        guard !matches.isEmpty else { return (line, []) }
+        let links = AttachmentLinks.imageLinks(in: line)
+        guard !links.isEmpty else { return (line, []) }
 
-        var paths: [String] = []
-        var cleaned = line
-        for match in matches.reversed() {
-            if match.numberOfRanges >= 2 {
-                let pathRange = match.range(at: 1)
-                if pathRange.location != NSNotFound {
-                    let raw = nsLine.substring(with: pathRange)
-                    let decoded = (raw.removingPercentEncoding ?? raw)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if decoded.hasPrefix("assets/"), !decoded.contains("..") {
-                        paths.insert(decoded, at: 0)
-                    }
-                }
+        let sortedLinks = links.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let paths = sortedLinks.map(\.path).filter { $0.hasPrefix("assets/") && !$0.contains("..") }
+        var kept = ""
+        kept.reserveCapacity(line.count)
+        var cursor = line.startIndex
+        for link in sortedLinks {
+            guard link.range.lowerBound >= cursor,
+                  link.range.upperBound <= line.endIndex else {
+                continue
             }
-            if let swiftRange = Range(match.range, in: cleaned) {
-                cleaned.removeSubrange(swiftRange)
-            }
+            kept.append(contentsOf: line[cursor..<link.range.lowerBound])
+            cursor = link.range.upperBound
         }
-        return (cleaned, paths)
+        if cursor < line.endIndex {
+            kept.append(contentsOf: line[cursor..<line.endIndex])
+        }
+        return (kept, paths)
     }
 
-    private static func parseHeading(_ trimmedLine: String) -> String? {
+    private static func parseHeading(_ trimmedLine: String) -> (level: Int, title: String)? {
         var hashes = 0
         var idx = trimmedLine.startIndex
         while idx < trimmedLine.endIndex && trimmedLine[idx] == "#" && hashes < 6 {
@@ -1558,7 +1693,7 @@ private struct KnotMarkdownPreviewView: View {
             return nil
         }
         let title = trimmedLine[idx...].trimmingCharacters(in: .whitespaces)
-        return title.isEmpty ? nil : title
+        return title.isEmpty ? nil : (hashes, title)
     }
 
     private static func countLeadingSpaces(_ line: String) -> Int {

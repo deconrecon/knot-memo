@@ -100,7 +100,7 @@ struct KnotMCPTests {
             #expect(resp["result"]?["protocolVersion"]?.stringValue == version)
             #expect(resp["result"]?["capabilities"]?["tools"] == .object([:]))
             #expect(resp["result"]?["serverInfo"]?["name"]?.stringValue == "knot")
-            #expect(resp["result"]?["serverInfo"]?["version"]?.stringValue == "0.1.0")
+            #expect(resp["result"]?["serverInfo"]?["version"]?.stringValue == KnotMCPServer.serverVersion)
         }
 
         // 2. Unsupported version falls back to latest supported ("2025-11-25")
@@ -524,5 +524,161 @@ struct KnotMCPTests {
             #expect(badResp["error"] == nil)
             #expect(badResp["result"]?["isError"]?.boolValue == true)
         }
+    }
+
+    @Test("All four MCP tools return an error and create nothing when the configured root folder does not exist")
+    func missingConfiguredRootDirectoryErrorsWithoutCreatingFolder() async throws {
+        let parent = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let missingRoot = parent.appendingPathComponent("moved-or-renamed-vault", isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: missingRoot.path))
+        #expect(!MemoryStore(rootDirectory: missingRoot).libraryExists)
+
+        let server = makeServer(
+            rootURL: missingRoot,
+            appConfig: KnotConfig(rootDirectoryPath: missingRoot.path, interfaceLanguage: .zhHans)
+        )
+
+        let expectedError = "Memory folder not found at \(missingRoot.path). It may have been moved or renamed; open Knot Settings and choose it again."
+
+        let calls: [(id: Int64, name: String, args: [String: JSONValue])] = [
+            (101, "remember", ["title": .string("测试"), "content": .string("正文")]),
+            (102, "search_memories", ["query": .string("测试")]),
+            (103, "read_memory", ["path": .string("Work/note.md")]),
+            (104, "list_categories", [:]),
+        ]
+
+        for call in calls {
+            let resp = try await sendJSON(server, .object([
+                "jsonrpc": .string("2.0"),
+                "id": .int(call.id),
+                "method": .string("tools/call"),
+                "params": .object([
+                    "name": .string(call.name),
+                    "arguments": .object(call.args),
+                ]),
+            ]))
+            #expect(resp["error"] == nil)
+            #expect(resp["result"]?["isError"]?.boolValue == true)
+            let text = try #require(resp["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
+            #expect(text == expectedError)
+            #expect(!FileManager.default.fileExists(atPath: missingRoot.path))
+        }
+    }
+
+    @Test("remember without title preserves caller category, tags, and summary on both organized and raw fallback paths, and read_memory allows ~category names")
+    func rememberWithoutTitlePreservesMetadataAndTildeCategoryRead() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let draftBody = try makeChatCompletionData(
+            content: #"{"action":"draft","title":"AI生成标题","category":"生活","suggested_new_category":"新建议","tags":["模型标签","重复标签"],"summary":"模型摘要","body":"整理后的正文。"}"#
+        )
+        let transport = MCPMockLLMTransport(results: [
+            .success(LLMHTTPResponse(statusCode: 200, body: draftBody)),
+            .success(LLMHTTPResponse(statusCode: 500, body: Data("Server Error".utf8))),
+            .success(LLMHTTPResponse(statusCode: 500, body: Data("Server Error".utf8))),
+        ])
+        let appConfig = KnotConfig(
+            baseURL: "http://127.0.0.1:8080/v1",
+            modelName: "local-model",
+            interfaceLanguage: .zhHans
+        )
+        let server = makeServer(rootURL: root, appConfig: appConfig, transport: transport)
+
+        // 1. Organized without title: valid caller category, caller tags first + merged model tags, caller summary
+        let orgResp = try await sendJSON(server, .object([
+            "jsonrpc": .string("2.0"),
+            "id": .int(201),
+            "method": .string("tools/call"),
+            "params": .object([
+                "name": .string("remember"),
+                "arguments": .object([
+                    "content": .string("一段待整理内容"),
+                    "category": .string("研发"),
+                    "tags": .array([.string("调用方标签"), .string("重复标签")]),
+                    "summary": .string("调用方自定义摘要"),
+                    "force_draft": .bool(true),
+                ]),
+            ]),
+        ]))
+        #expect(orgResp["result"]?["isError"] == nil)
+        let orgNote = try MemoryStore(rootDirectory: root).loadMemory(relativePath: "研发/AI生成标题.md").note
+        #expect(orgNote.category == "研发")
+        #expect(orgNote.tags == ["调用方标签", "重复标签", "模型标签"])
+        #expect(orgNote.summary == "调用方自定义摘要")
+
+        // 2. Raw fallback with valid category -> keeps caller category, tags, summary
+        let rawValidResp = try await sendJSON(server, .object([
+            "jsonrpc": .string("2.0"),
+            "id": .int(202),
+            "method": .string("tools/call"),
+            "params": .object([
+                "name": .string("remember"),
+                "arguments": .object([
+                    "content": .string("有效类目兜底保存"),
+                    "category": .string("工作"),
+                    "tags": .array([.string("兜底标签")]),
+                    "summary": .string("兜底摘要"),
+                ]),
+            ]),
+        ]))
+        #expect(rawValidResp["result"]?["isError"] == nil)
+        let rawValidNote = try MemoryStore(rootDirectory: root).loadMemory(relativePath: "工作/有效类目兜底保存.md").note
+        #expect(rawValidNote.status == .raw)
+        #expect(rawValidNote.category == "工作")
+        #expect(rawValidNote.tags == ["兜底标签"])
+        #expect(rawValidNote.summary == "兜底摘要")
+
+        // 3. Raw fallback with invalid category -> falls back to Inbox while keeping tags & summary
+        let rawInvalidResp = try await sendJSON(server, .object([
+            "jsonrpc": .string("2.0"),
+            "id": .int(203),
+            "method": .string("tools/call"),
+            "params": .object([
+                "name": .string("remember"),
+                "arguments": .object([
+                    "content": .string("无效类目兜底保存"),
+                    "category": .string("不存在的类目"),
+                    "tags": .array([.string("保留标签")]),
+                    "summary": .string("保留摘要"),
+                ]),
+            ]),
+        ]))
+        #expect(rawInvalidResp["result"]?["isError"] == nil)
+        let rawInvalidNote = try MemoryStore(rootDirectory: root).loadMemory(relativePath: "收件箱/无效类目兜底保存.md").note
+        #expect(rawInvalidNote.status == .raw)
+        #expect(rawInvalidNote.category == "收件箱")
+        #expect(rawInvalidNote.tags == ["保留标签"])
+        #expect(rawInvalidNote.summary == "保留摘要")
+
+        // 4. read_memory allows category folders starting with `~` (e.g. `~暂存/笔记.md`) while still blocking `~/secret.md`
+        let tildeDir = root.appendingPathComponent("~暂存", isDirectory: true)
+        try FileManager.default.createDirectory(at: tildeDir, withIntermediateDirectories: true)
+        try "暂存内容".write(to: tildeDir.appendingPathComponent("笔记.md"), atomically: true, encoding: .utf8)
+
+        let allowedTilde = try await sendJSON(server, .object([
+            "jsonrpc": .string("2.0"),
+            "id": .int(204),
+            "method": .string("tools/call"),
+            "params": .object([
+                "name": .string("read_memory"),
+                "arguments": .object(["path": .string("~暂存/笔记.md")]),
+            ]),
+        ]))
+        #expect(allowedTilde["result"]?["isError"] == nil)
+        #expect(allowedTilde["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue == "暂存内容")
+
+        let blockedHome = try await sendJSON(server, .object([
+            "jsonrpc": .string("2.0"),
+            "id": .int(205),
+            "method": .string("tools/call"),
+            "params": .object([
+                "name": .string("read_memory"),
+                "arguments": .object(["path": .string("~/secret.md")]),
+            ]),
+        ]))
+        #expect(blockedHome["result"]?["isError"]?.boolValue == true)
     }
 }

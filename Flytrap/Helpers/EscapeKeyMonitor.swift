@@ -7,6 +7,7 @@ final class EscapeKeyMonitor {
     private(set) var isHolding = false
     private var didTriggerHold = false
 
+    var shouldIntercept: (() -> Bool)?
     var onTap: (() -> Void)?
     var onHold: (() -> Void)?
     var onHoldStart: (() -> Void)?
@@ -16,17 +17,35 @@ final class EscapeKeyMonitor {
     func start() {
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
+            guard let self else { return event }
+            if !self.isHolding {
+                if let shouldIntercept = self.shouldIntercept, !shouldIntercept() {
+                    return event
+                }
+            }
             // Consume the event (return nil) to prevent system beep
             if !event.isARepeat {
-                self?.startHold()
+                self.startHold()
             }
             return nil
         }
 
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
             guard event.keyCode == 53 else { return event }
-            self?.endHold()
+            guard let self, self.isHolding || self.didTriggerHold else { return event }
+            self.endHold()
             return nil
+        }
+    }
+
+    func cancelHold() {
+        let wasHolding = isHolding
+        holdTimer?.invalidate()
+        holdTimer = nil
+        isHolding = false
+        didTriggerHold = false
+        if wasHolding {
+            onHoldCancel?()
         }
     }
 
@@ -61,6 +80,8 @@ final class EscapeKeyMonitor {
         keyUpMonitor = nil
         holdTimer?.invalidate()
         holdTimer = nil
+        isHolding = false
+        didTriggerHold = false
     }
 
     deinit {

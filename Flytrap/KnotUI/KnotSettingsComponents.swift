@@ -588,6 +588,7 @@ struct KnotSettingsSecureField: View {
     let placeholder: String
     let accessibilityLabel: String
     @Binding var text: String
+    var onFocusChange: ((Bool) -> Void)? = nil
 
     @Environment(\.knotTheme) private var theme
     @FocusState private var isFocused: Bool
@@ -628,6 +629,9 @@ struct KnotSettingsSecureField: View {
                 .stroke(theme.settingsSelection.opacity(isFocused ? 0.25 : 0), lineWidth: 3)
                 .padding(-1.5)
         )
+        .onChange(of: isFocused) { _, nowFocused in
+            onFocusChange?(nowFocused)
+        }
     }
 }
 

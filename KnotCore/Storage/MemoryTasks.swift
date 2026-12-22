@@ -72,33 +72,38 @@ public enum MemoryTasks {
 
     /// Formats a `Date` as `YYYY-MM-DD` in the given time zone.
     public static func formatDate(_ date: Date, timeZone: TimeZone = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        FrontMatterCodec.formatLocalDate(date, timeZone: timeZone)
     }
 
-    /// Parses all Markdown checkboxes in `body`, skipping fenced code blocks and stopping at the raw record heading.
+    /// Parses all Markdown checkboxes in `body`, skipping fenced code blocks and raw record sections
+    /// (from a raw record heading until the next heading of equal or higher level).
     public static func parse(body: String) -> [MemoryTask] {
         let lines = splitLinesPreservingEndings(body)
         var tasks: [MemoryTask] = []
-        var inCodeFence = false
+        var fenceTracker = MarkdownFenceTracker()
+        var rawRecordLevel: Int?
         var taskIndex = 0
 
         for (lineIndex, entry) in lines.enumerated() {
             let line = entry.content
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let kind = fenceTracker.consume(line)
+            if kind != .text {
+                continue
+            }
 
-            if trimmed.hasPrefix("```") {
-                inCodeFence.toggle()
-                continue
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let level = headingLevel(trimmed) {
+                if isRawRecordHeading(trimmed) {
+                    rawRecordLevel = level
+                    continue
+                }
+                if let activeLevel = rawRecordLevel, level <= activeLevel {
+                    rawRecordLevel = nil
+                }
             }
-            if inCodeFence {
+
+            if rawRecordLevel != nil {
                 continue
-            }
-            if isRawRecordHeading(trimmed) {
-                break
             }
 
             let fullRange = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -241,7 +246,7 @@ public enum MemoryTasks {
         return result
     }
 
-    static func isRawRecordHeading(_ trimmedLine: String, exactLevel: Int? = nil) -> Bool {
+    static func headingLevel(_ trimmedLine: String) -> Int? {
         var hashes = 0
         var idx = trimmedLine.startIndex
         while idx < trimmedLine.endIndex && trimmedLine[idx] == "#" && hashes < 6 {
@@ -249,12 +254,20 @@ public enum MemoryTasks {
             idx = trimmedLine.index(after: idx)
         }
         guard hashes > 0, idx < trimmedLine.endIndex, trimmedLine[idx] == " " else {
+            return nil
+        }
+        return hashes
+    }
+
+    public static func isRawRecordHeading(_ trimmedLine: String, exactLevel: Int? = nil) -> Bool {
+        guard let hashes = headingLevel(trimmedLine) else {
             return false
         }
         if let exactLevel, hashes != exactLevel {
             return false
         }
-        let title = trimmedLine[idx...].trimmingCharacters(in: .whitespaces)
+        let afterHashes = trimmedLine.index(trimmedLine.startIndex, offsetBy: hashes)
+        let title = trimmedLine[afterHashes...].trimmingCharacters(in: .whitespaces)
         return rawRecordHeadings.contains(title)
     }
 

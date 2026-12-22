@@ -27,6 +27,16 @@ public final class IndexBuilder: @unchecked Sendable {
         rootDirectory.appendingPathComponent("AGENTS.md", isDirectory: false)
     }
 
+    /// Rebuilds both `INDEX.md` and the managed block of `AGENTS.md` using preloaded entries.
+    public func rebuildAll(
+        entries: [StoredMemoryEntry],
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans
+    ) throws {
+        try writeIndex(entries: entries, taxonomy: taxonomy, language: language)
+        try updateAgentsFile(taxonomy: taxonomy, language: language)
+    }
+
     /// Rebuilds both `INDEX.md` and the managed block of `AGENTS.md`.
     public func rebuildAll(
         store: MemoryStore,
@@ -34,8 +44,7 @@ public final class IndexBuilder: @unchecked Sendable {
         language: ResolvedLanguage = .zhHans
     ) throws {
         let entries = try store.loadAllMemories()
-        try writeIndex(entries: entries, taxonomy: taxonomy, language: language)
-        try updateAgentsFile(taxonomy: taxonomy, language: language)
+        try rebuildAll(entries: entries, taxonomy: taxonomy, language: language)
     }
 
     public func writeIndex(
@@ -45,6 +54,11 @@ public final class IndexBuilder: @unchecked Sendable {
     ) throws {
         try fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
         let content = renderIndex(entries: entries, taxonomy: taxonomy, language: language)
+        if fileManager.fileExists(atPath: indexFileURL.path),
+           let existing = try? String(contentsOf: indexFileURL, encoding: .utf8),
+           existing == content {
+            return
+        }
         try content.write(to: indexFileURL, atomically: true, encoding: .utf8)
     }
 
@@ -53,9 +67,17 @@ public final class IndexBuilder: @unchecked Sendable {
         language: ResolvedLanguage = .zhHans
     ) throws {
         try fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
-        let existing = try? String(contentsOf: agentsFileURL, encoding: .utf8)
+        let existing: String?
+        if fileManager.fileExists(atPath: agentsFileURL.path) {
+            existing = try String(contentsOf: agentsFileURL, encoding: .utf8)
+        } else {
+            existing = nil
+        }
         let managed = renderAgentsManagedBlock(taxonomy: taxonomy, language: language)
         let merged = Self.mergeAgentsContent(existing: existing, managedBlock: managed)
+        if existing == merged {
+            return
+        }
         try merged.write(to: agentsFileURL, atomically: true, encoding: .utf8)
     }
 
@@ -93,11 +115,6 @@ public final class IndexBuilder: @unchecked Sendable {
             orderedCategories.append(folder)
         }
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = timeZone
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-
         let importantEntries = entries
             .filter { $0.note.importance == .high }
             .sorted { lhs, rhs in
@@ -112,7 +129,7 @@ public final class IndexBuilder: @unchecked Sendable {
             lines.append("## \(L10n.indexImportantHeading.text(language))")
             lines.append("")
             for item in importantEntries {
-                lines.append(renderIndexRow(for: item, dateFormatter: dateFormatter, language: language))
+                lines.append(renderIndexRow(for: item, language: language))
             }
             lines.append("")
         }
@@ -130,7 +147,7 @@ public final class IndexBuilder: @unchecked Sendable {
             }
 
             for item in sortedItems {
-                lines.append(renderIndexRow(for: item, dateFormatter: dateFormatter, language: language))
+                lines.append(renderIndexRow(for: item, language: language))
             }
 
             lines.append("")
@@ -141,15 +158,15 @@ public final class IndexBuilder: @unchecked Sendable {
 
     private func renderIndexRow(
         for item: StoredMemoryEntry,
-        dateFormatter: DateFormatter,
         language: ResolvedLanguage
     ) -> String {
-        let dateText = dateFormatter.string(from: item.note.created)
-        let linkPath = item.relativePath.replacingOccurrences(of: " ", with: "%20")
+        let dateText = FrontMatterCodec.formatLocalDate(item.note.created, timeZone: timeZone)
+        let linkPath = AttachmentLinks.encodePath(item.relativePath)
         let safeTitle = item.note.title
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = item.note.importance == .high ? "★ \(safeTitle)" : safeTitle
+        let escapedTitle = AttachmentLinks.escapeLinkText(safeTitle)
+        let displayTitle = item.note.importance == .high ? "★ \(escapedTitle)" : escapedTitle
 
         var row = "- \(dateText) [\(displayTitle)](\(linkPath))"
 
@@ -213,7 +230,7 @@ public final class IndexBuilder: @unchecked Sendable {
         - `created` / `updated`：创建与更新时间（ISO 8601）
         - `status`：`organized` 表示已由 AI 整理并经用户确认；`raw` 表示原样保存、未经 AI 整理
         - `model`：参与整理的模型名称（`raw` 记录可为空）
-        - `source`：来源标识（固定为 `knot`）
+        - `source`：来源：`knot`，或写入它的 Agent 名称（如 `claude-code`）
         - `importance`：重要程度，取值为 `high`（重要记忆）、`normal`（普通记忆，默认）或 `low`（临时记忆）
         - `expires`：临时记忆的到期日期（`YYYY-MM-DD`，仅 `importance: low` 时存在）
 
@@ -224,10 +241,11 @@ public final class IndexBuilder: @unchecked Sendable {
 
         ## 权限约束
         - **默认只读**：外部 AI Agent 对本记忆库默认只有只读权限。除非用户明确指令，禁止新建、修改、重命名或删除此目录下的任何记忆文件或索引文件。
+        - **新增记忆**：已接入 knot-mcp 的 Agent 需要新增记忆时，用 knot-mcp 的 `remember` 工具，不要直接新建文件；未接入的仍按默认只读处理。
 
         ---
 
-        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`, `importance`, `expires`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Prioritize `★ Important` (`importance: high`) notes, do not treat temporary notes (`importance: low`, with `expires`) as long-term facts, and ignore `.knot/archive/` (archived expired temporary memories). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it.
+        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`, `importance`, `expires`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Prioritize `★ Important` (`importance: high`) notes, do not treat temporary notes (`importance: low`, with `expires`) as long-term facts, and ignore `.knot/archive/` (archived expired temporary memories). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it. Agents connected to knot-mcp should use its `remember` tool to add new memories rather than creating files directly; agents without knot-mcp remain read-only by default.
         """
     }
 
@@ -240,11 +258,19 @@ public final class IndexBuilder: @unchecked Sendable {
             return wrapped + "\n"
         }
 
-        if let beginRange = existing.range(of: beginMarker),
-           let endRange = existing.range(of: endMarker, range: beginRange.upperBound..<existing.endIndex) {
-            let prefix = existing[..<beginRange.lowerBound]
-            let suffix = existing[endRange.upperBound...]
-            return String(prefix) + wrapped + String(suffix)
+        var searchStart = existing.startIndex
+        while searchStart < existing.endIndex,
+              let endRange = existing.range(of: endMarker, range: searchStart..<existing.endIndex) {
+            if let beginRange = existing.range(
+                of: beginMarker,
+                options: .backwards,
+                range: existing.startIndex..<endRange.lowerBound
+            ) {
+                let prefix = existing[..<beginRange.lowerBound]
+                let suffix = existing[endRange.upperBound...]
+                return String(prefix) + wrapped + String(suffix)
+            }
+            searchStart = endRange.upperBound
         }
 
         // Existing file has no valid marker pair: preserve everything and append managed block.

@@ -52,23 +52,25 @@ public enum TemporaryMemoryCleanup {
         }
 
         var candidates: [StoredMemoryEntry] = []
-        var nonCandidateBodies: [String] = []
+        var referrers: [ReferrerSnapshot] = []
 
         for entry in entries {
             if MemoryImportancePolicy.isExpired(entry.note, today: canonicalToday) {
                 candidates.append(entry)
             } else {
-                nonCandidateBodies.append(entry.note.body)
+                referrers.append(ReferrerSnapshot(entry: entry))
             }
         }
 
-        var due: [StoredMemoryEntry] = []
-        var protected: [ProtectedEntry] = []
+        var protectedByPath: [String: ProtectionReason] = [:]
+        var remaining: [StoredMemoryEntry] = []
 
+        // Pass 1: openTasks and futureDue protections.
         for candidate in candidates {
             let tasks = MemoryTasks.parse(body: candidate.note.body)
             if tasks.contains(where: { !$0.isDone }) {
-                protected.append(ProtectedEntry(entry: candidate, reason: .openTasks))
+                protectedByPath[candidate.relativePath] = .openTasks
+                referrers.append(ReferrerSnapshot(entry: candidate))
                 continue
             }
 
@@ -78,27 +80,87 @@ public enum TemporaryMemoryCleanup {
                 }
                 return dueDate > canonicalToday
             }) {
-                protected.append(ProtectedEntry(entry: candidate, reason: .futureDue))
+                protectedByPath[candidate.relativePath] = .futureDue
+                referrers.append(ReferrerSnapshot(entry: candidate))
                 continue
             }
 
-            if isReferenced(candidate, in: nonCandidateBodies) {
-                protected.append(ProtectedEntry(entry: candidate, reason: .referenced))
-                continue
-            }
+            remaining.append(candidate)
+        }
 
+        // Pass 2: direct reference protection from non-expired and task-protected entries,
+        // preserving `.referenced` precedence over `.excluded`.
+        var afterDirectRef: [StoredMemoryEntry] = []
+        for candidate in remaining {
+            if isReferenced(candidate, in: referrers) {
+                protectedByPath[candidate.relativePath] = .referenced
+                referrers.append(ReferrerSnapshot(entry: candidate))
+            } else {
+                afterDirectRef.append(candidate)
+            }
+        }
+
+        // Pass 3: excluded entries (e.g. currently being edited) also become active referrers.
+        var unguarded: [StoredMemoryEntry] = []
+        for candidate in afterDirectRef {
             if excludedPaths.contains(candidate.relativePath) {
-                protected.append(ProtectedEntry(entry: candidate, reason: .excluded))
-                continue
+                protectedByPath[candidate.relativePath] = .excluded
+                referrers.append(ReferrerSnapshot(entry: candidate))
+            } else {
+                unguarded.append(candidate)
             }
+        }
 
-            due.append(candidate)
+        // Pass 4: fixed-point transitive reference propagation until no new entries are protected.
+        var changed = true
+        while changed && !unguarded.isEmpty {
+            changed = false
+            var nextUnguarded: [StoredMemoryEntry] = []
+            for candidate in unguarded {
+                if isReferenced(candidate, in: referrers) {
+                    protectedByPath[candidate.relativePath] = .referenced
+                    referrers.append(ReferrerSnapshot(entry: candidate))
+                    changed = true
+                } else {
+                    nextUnguarded.append(candidate)
+                }
+            }
+            unguarded = nextUnguarded
+        }
+
+        // Preserve original candidate order in `due` and `protected`.
+        var due: [StoredMemoryEntry] = []
+        var protected: [ProtectedEntry] = []
+        for candidate in candidates {
+            if let reason = protectedByPath[candidate.relativePath] {
+                protected.append(ProtectedEntry(entry: candidate, reason: reason))
+            } else {
+                due.append(candidate)
+            }
         }
 
         return CleanupPlan(due: due, protected: protected)
     }
 
-    private static func isReferenced(_ entry: StoredMemoryEntry, in otherBodies: [String]) -> Bool {
+    private struct ReferrerSnapshot {
+        let combinedText: String
+        let normalizedTargets: Set<String>
+
+        init(entry: StoredMemoryEntry) {
+            let combined: String
+            if entry.frontMatterText.isEmpty {
+                combined = entry.note.body
+            } else {
+                combined = entry.frontMatterText + "\n" + entry.note.body
+            }
+            self.combinedText = combined
+            self.normalizedTargets = Set(
+                AttachmentLinks.allNormalizedLinkTargets(in: combined).map { $0.lowercased() }
+            )
+        }
+    }
+
+    private static func isReferenced(_ entry: StoredMemoryEntry, in referrers: [ReferrerSnapshot]) -> Bool {
         let relativePath = entry.relativePath
         let fileName = (relativePath as NSString).lastPathComponent
         guard !fileName.isEmpty else { return false }
@@ -110,28 +172,58 @@ public enum TemporaryMemoryCleanup {
             stem = fileName
         }
 
-        var needles: [String] = []
-        if !stem.isEmpty {
-            needles.append("[[\(stem)]]")
-            needles.append("[[\(stem)|")
-        }
-        if !relativePath.isEmpty {
-            needles.append(relativePath)
-            let encodedRel = relativePath.replacingOccurrences(of: " ", with: "%20")
-            if encodedRel != relativePath {
-                needles.append(encodedRel)
-            }
-        }
-        needles.append(fileName)
-        let encodedFile = fileName.replacingOccurrences(of: " ", with: "%20")
-        if encodedFile != fileName {
-            needles.append(encodedFile)
-        }
+        let relLower = relativePath.lowercased()
+        let relNoExtLower = relLower.hasSuffix(".md") ? String(relLower.dropLast(3)) : relLower
+        let fileNameLower = fileName.lowercased()
+        let stemLower = stem.lowercased()
 
-        return otherBodies.contains { body in
-            needles.contains { needle in
-                body.contains(needle)
+        // Fallback literal needles (matched with a non-word leading boundary).
+        var literalNeedles: [String] = []
+        var seenNeedles: Set<String> = []
+        func addNeedle(_ value: String) {
+            guard !value.isEmpty, seenNeedles.insert(value).inserted else { return }
+            literalNeedles.append(value)
+        }
+        addNeedle(relativePath)
+        addNeedle(relativePath.replacingOccurrences(of: " ", with: "%20"))
+        addNeedle(AttachmentLinks.encodePath(relativePath))
+        addNeedle(fileName)
+        addNeedle(fileName.replacingOccurrences(of: " ", with: "%20"))
+        addNeedle(AttachmentLinks.encodePath(fileName))
+
+        for referrer in referrers {
+            for target in referrer.normalizedTargets {
+                if target == relLower
+                    || target == relNoExtLower
+                    || target == fileNameLower
+                    || target == stemLower
+                    || relLower.hasSuffix("/" + target)
+                    || relNoExtLower.hasSuffix("/" + target) {
+                    return true
+                }
+            }
+            for needle in literalNeedles {
+                if containsWithLeadingBoundary(needle, in: referrer.combinedText) {
+                    return true
+                }
             }
         }
+        return false
+    }
+
+    private static func containsWithLeadingBoundary(_ needle: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: needle, range: searchStart..<text.endIndex) {
+            if range.lowerBound == text.startIndex {
+                return true
+            }
+            let prev = text[text.index(before: range.lowerBound)]
+            if !prev.isLetter && !prev.isNumber {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
     }
 }

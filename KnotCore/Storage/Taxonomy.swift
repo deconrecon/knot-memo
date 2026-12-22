@@ -6,6 +6,7 @@ public enum TaxonomyError: Error, Equatable, Sendable {
     case limitExceeded(max: Int)
     case cannotRemoveInbox
     case categoryNotFound(String)
+    case unreadable(String)
 }
 
 public struct CategoryItem: Codable, Equatable, Hashable, Identifiable, Sendable {
@@ -155,6 +156,9 @@ public struct Taxonomy: Codable, Equatable, Sendable {
         if name == "." || name == ".." || name.hasPrefix(".") {
             return false
         }
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "assets" {
+            return false
+        }
         let forbidden: [Character] = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\0"]
         return !name.contains(where: { forbidden.contains($0) })
     }
@@ -178,9 +182,14 @@ public final class TaxonomyStore: @unchecked Sendable {
 
     public func loadOrCreate(defaultLanguage: ResolvedLanguage = .zhHans) throws -> Taxonomy {
         if fileManager.fileExists(atPath: taxonomyFileURL.path) {
-            let data = try Data(contentsOf: taxonomyFileURL)
-            let decoder = JSONDecoder()
-            let loaded = try decoder.decode(Taxonomy.self, from: data)
+            let loaded: Taxonomy
+            do {
+                let data = try Data(contentsOf: taxonomyFileURL)
+                let decoder = JSONDecoder()
+                loaded = try decoder.decode(Taxonomy.self, from: data)
+            } catch {
+                throw TaxonomyError.unreadable(error.localizedDescription)
+            }
             if !loaded.categories.isEmpty {
                 return loaded
             }
@@ -189,6 +198,37 @@ public final class TaxonomyStore: @unchecked Sendable {
         let created = Taxonomy.defaultTaxonomy(for: defaultLanguage)
         try save(created)
         return created
+    }
+
+    /// Reads the latest taxonomy from disk, applies `mutate`, and saves, all under the library lock.
+    /// Throws `TaxonomyError.unreadable` instead of overwriting when an existing file can't be decoded.
+    public func update(
+        defaultLanguage: ResolvedLanguage = .zhHans,
+        _ mutate: (inout Taxonomy) throws -> Void
+    ) throws -> Taxonomy {
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            var taxonomy: Taxonomy
+            if fileManager.fileExists(atPath: taxonomyFileURL.path) {
+                let loaded: Taxonomy
+                do {
+                    let data = try Data(contentsOf: taxonomyFileURL)
+                    let decoder = JSONDecoder()
+                    loaded = try decoder.decode(Taxonomy.self, from: data)
+                } catch {
+                    throw TaxonomyError.unreadable(error.localizedDescription)
+                }
+                taxonomy = loaded.categories.isEmpty
+                    ? Taxonomy.defaultTaxonomy(for: defaultLanguage)
+                    : loaded
+            } else {
+                taxonomy = Taxonomy.defaultTaxonomy(for: defaultLanguage)
+            }
+
+            try mutate(&taxonomy)
+            try save(taxonomy)
+            return taxonomy
+        }
     }
 
     public func save(_ taxonomy: Taxonomy) throws {

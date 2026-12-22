@@ -3,47 +3,13 @@ import Foundation
 /// Pure functions for splitting a memory's body from its raw record section and merging
 /// AI-integrated or verbatim supplements back into the Markdown body.
 public enum MemorySupplement {
-    /// Splits `body` into `(main, rawRecord)` at the first `## ` heading whose title matches
-    /// the localized raw record heading (`原始记录` or `Original Record`), ignoring lines inside
-    /// fenced code blocks (` ``` `). `rawRecord` includes the heading line itself.
+    /// Splits `body` into `(main, rawRecord)` extracting any `## 原始记录` / `## Original Record`
+    /// section (up to the next level-1 or level-2 heading outside fenced code blocks).
+    /// Sections appended by the user after the raw record remain in `main`.
     public static func split(body: String) -> (main: String, rawRecord: String?) {
-        let normalized = normalizeNewlines(body)
-        let lines = normalized.components(separatedBy: "\n")
-        var inCodeFence = false
-        var splitIndex: Int?
-
-        for (index, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                inCodeFence.toggle()
-                continue
-            }
-            if inCodeFence {
-                continue
-            }
-            if MemoryTasks.isRawRecordHeading(trimmed, exactLevel: 2) {
-                splitIndex = index
-                break
-            }
-        }
-
-        guard let splitIndex else {
-            return (
-                main: normalized.trimmingCharacters(in: .whitespacesAndNewlines),
-                rawRecord: nil
-            )
-        }
-
-        let mainText = lines[..<splitIndex]
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawRecordText = lines[splitIndex...]
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (
-            main: mainText,
-            rawRecord: rawRecordText.isEmpty ? nil : rawRecordText
-        )
+        let sections = splitSections(body: body)
+        let main = joinSections([sections.beforeRaw, sections.afterRaw])
+        return (main: main, rawRecord: sections.rawRecord)
     }
 
     /// Formats one supplement entry for the raw record section:
@@ -89,19 +55,19 @@ public enum MemorySupplement {
         // Drop any raw record section the model emitted despite the prompt, so it is never duplicated.
         var mainSection = split(body: aiMainBody).main
 
-        // Preserve any attachment link lines (`](../assets/...`) from the original main body
-        // whose referenced path is missing from the AI result.
-        var knownPaths = Set(MemoryStore.referencedAttachmentPaths(in: mainSection))
+        // Preserve any local attachment lines (`](../assets/…`, `](./assets/…`, `](assets/…`, `![[…]]`)
+        // from the original main body whose referenced file is missing from the AI result.
+        var knownTargets = localAttachmentTargets(in: mainSection)
         var missingAttachmentLines: [String] = []
         for line in originalMain.components(separatedBy: "\n") {
-            guard line.contains("](../assets/") else { continue }
-            let linePaths = MemoryStore.referencedAttachmentPaths(in: line)
-            guard !linePaths.isEmpty else { continue }
-            if linePaths.contains(where: { !knownPaths.contains($0) }) {
+            let lineTargets = localAttachmentTargets(in: line)
+            guard !lineTargets.isEmpty else { continue }
+            let hasMissing = lineTargets.contains { target in
+                !knownTargets.contains { AttachmentLinks.targetsReferToSameFile($0, target) }
+            }
+            if hasMissing {
                 missingAttachmentLines.append(line)
-                for path in linePaths {
-                    knownPaths.insert(path)
-                }
+                knownTargets.append(contentsOf: lineTargets)
             }
         }
 
@@ -127,8 +93,8 @@ public enum MemorySupplement {
         return joinSections([mainSection, rawRecordSection])
     }
 
-    /// Appends the supplement verbatim as a new paragraph at the end of the main body and records
-    /// it in the raw record section (treating `originalStatus` as `.organized` so raw text is not duplicated).
+    /// Appends the supplement verbatim as a new paragraph at the end of the pre-raw-record body,
+    /// records it in the raw record section, and preserves any user-appended sections after raw record.
     public static func appendVerbatim(
         originalBody: String,
         supplement: String,
@@ -136,13 +102,13 @@ public enum MemorySupplement {
         timeZone: TimeZone = .current,
         language: ResolvedLanguage = .zhHans
     ) -> String {
-        let (originalMain, existingRawRecord) = split(body: originalBody)
+        let sections = splitSections(body: originalBody)
         let trimmedSupplement = normalizeNewlines(supplement).trimmingCharacters(in: .whitespacesAndNewlines)
-        let mainSection = joinSections([originalMain, trimmedSupplement])
+        let beforeWithSupplement = joinSections([sections.beforeRaw, trimmedSupplement])
 
         let rawRecordSection = buildRawRecordSection(
-            existingRawRecord: existingRawRecord,
-            originalMain: originalMain,
+            existingRawRecord: sections.rawRecord,
+            originalMain: joinSections([sections.beforeRaw, sections.afterRaw]),
             supplement: supplement,
             date: date,
             timeZone: timeZone,
@@ -150,10 +116,79 @@ public enum MemorySupplement {
             originalStatus: .organized
         )
 
-        return joinSections([mainSection, rawRecordSection])
+        return joinSections([beforeWithSupplement, rawRecordSection, sections.afterRaw])
     }
 
     // MARK: - Private Helpers
+
+    private struct SplitSections {
+        let beforeRaw: String
+        let rawRecord: String?
+        let afterRaw: String
+    }
+
+    private static func splitSections(body: String) -> SplitSections {
+        let normalized = normalizeNewlines(body)
+        let lines = normalized.components(separatedBy: "\n")
+
+        var fenceTracker = MarkdownFenceTracker()
+        var inRawRecord = false
+        var seenAnyRaw = false
+        var beforeLines: [String] = []
+        var rawBlocks: [[String]] = []
+        var afterLines: [String] = []
+
+        for line in lines {
+            let kind = fenceTracker.consume(line)
+            if kind == .text {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if MemoryTasks.isRawRecordHeading(trimmed, exactLevel: 2) {
+                    inRawRecord = true
+                    seenAnyRaw = true
+                    rawBlocks.append([line])
+                    continue
+                }
+                if inRawRecord, let level = MemoryTasks.headingLevel(trimmed), level <= 2 {
+                    inRawRecord = false
+                }
+            }
+
+            if inRawRecord {
+                rawBlocks[rawBlocks.count - 1].append(line)
+            } else if seenAnyRaw {
+                afterLines.append(line)
+            } else {
+                beforeLines.append(line)
+            }
+        }
+
+        let beforeText = beforeLines
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterText = afterLines
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = rawBlocks
+            .map { $0.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+
+        return SplitSections(
+            beforeRaw: beforeText,
+            rawRecord: rawText.isEmpty ? nil : rawText,
+            afterRaw: afterText
+        )
+    }
+
+    private static func localAttachmentTargets(in text: String) -> [String] {
+        var targets = AttachmentLinks.referencedPaths(in: text)
+        for embed in AttachmentLinks.wikiEmbedTargets(in: text) {
+            if let normalized = AttachmentLinks.normalizeLinkTarget(embed, stripBlockCaret: true) {
+                targets.append(normalized)
+            }
+        }
+        return targets
+    }
 
     private static func buildRawRecordSection(
         existingRawRecord: String?,
@@ -198,8 +233,6 @@ public enum MemorySupplement {
     }
 
     private static func normalizeNewlines(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        FrontMatterCodec.normalizeNewlines(text)
     }
 }

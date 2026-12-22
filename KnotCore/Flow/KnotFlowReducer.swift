@@ -48,7 +48,7 @@ public struct ThinkingContext: Codable, Equatable, Sendable {
     public let requestID: Int
     public let round: Int
     public let rawInput: String
-    public let attachments: [AttachmentRef]
+    public var attachments: [AttachmentRef]
     public let qaHistory: [QATurn]
     public let forceDraft: Bool
 
@@ -72,7 +72,7 @@ public struct ThinkingContext: Codable, Equatable, Sendable {
 public struct GrillingContext: Codable, Equatable, Sendable {
     public let round: Int
     public let rawInput: String
-    public let attachments: [AttachmentRef]
+    public var attachments: [AttachmentRef]
     public let qaHistory: [QATurn]
     public let questions: [GrillQuestion]
     public var answers: [String]
@@ -103,7 +103,7 @@ public struct PreviewContext: Codable, Equatable, Sendable {
     public let fallbackReason: String?
     public var lastSaveError: String?
     public let rawInput: String
-    public let attachments: [AttachmentRef]
+    public var attachments: [AttachmentRef]
     public let qaHistory: [QATurn]
     public let lastRequestID: Int
 
@@ -203,6 +203,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
     public let requestID: Int
     public let round: Int
     public let rawInput: String
+    public let attachmentNames: [String]
     public let qaHistory: [QATurn]
     public let forceDraft: Bool
     public let allowTemporary: Bool
@@ -211,6 +212,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
         requestID: Int,
         round: Int,
         rawInput: String,
+        attachmentNames: [String] = [],
         qaHistory: [QATurn] = [],
         forceDraft: Bool = false,
         allowTemporary: Bool = true
@@ -218,6 +220,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
         self.requestID = requestID
         self.round = round
         self.rawInput = rawInput
+        self.attachmentNames = attachmentNames
         self.qaHistory = qaHistory
         self.forceDraft = forceDraft
         self.allowTemporary = allowTemporary
@@ -227,6 +230,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
         case requestID
         case round
         case rawInput
+        case attachmentNames
         case qaHistory
         case forceDraft
         case allowTemporary
@@ -237,6 +241,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
         self.requestID = try container.decode(Int.self, forKey: .requestID)
         self.round = try container.decode(Int.self, forKey: .round)
         self.rawInput = try container.decode(String.self, forKey: .rawInput)
+        self.attachmentNames = try container.decodeIfPresent([String].self, forKey: .attachmentNames) ?? []
         self.qaHistory = try container.decode([QATurn].self, forKey: .qaHistory)
         self.forceDraft = try container.decode(Bool.self, forKey: .forceDraft)
         self.allowTemporary = (try? container.decodeIfPresent(Bool.self, forKey: .allowTemporary)) ?? true
@@ -252,6 +257,7 @@ public struct KnotLLMRequest: Codable, Equatable, Sendable {
     ) -> PromptContext {
         PromptContext(
             rawInput: rawInput,
+            attachmentNames: attachmentNames,
             qaHistory: qaHistory,
             taxonomy: taxonomy,
             frequentTags: frequentTags,
@@ -295,6 +301,7 @@ public enum KnotFlowEvent: Equatable, Sendable {
     case saveFailed(message: String)
 
     // Global
+    case setAttachments([AttachmentRef])
     case discard
 }
 
@@ -315,7 +322,30 @@ public enum KnotFlowReducer {
         event: KnotFlowEvent,
         policy: KnotFlowPolicy
     ) -> (KnotFlowState, [KnotEffect]) {
+        if case .setAttachments(let attachments) = event {
+            switch state {
+            case .composing(var ctx):
+                ctx.attachments = attachments
+                return (.composing(ctx), [.persist])
+            case .thinking(var ctx):
+                ctx.attachments = attachments
+                return (.thinking(ctx), [.persist])
+            case .grilling(var ctx):
+                ctx.attachments = attachments
+                return (.grilling(ctx), [.persist])
+            case .preview(var ctx):
+                ctx.attachments = attachments
+                ctx.draft.attachments = attachments
+                return (.preview(ctx), [.persist])
+            case .saving:
+                return (state, [])
+            }
+        }
+
         if case .discard = event {
+            if case .saving = state {
+                return (state, [])
+            }
             let orphanCandidates = state.currentAttachments
             var effects: [KnotEffect] = []
             switch state {
@@ -379,6 +409,7 @@ public enum KnotFlowReducer {
                     requestID: reqID,
                     round: 1,
                     rawInput: ctx.rawInput,
+                    attachmentNames: ctx.attachments.map(\.originalFilename),
                     qaHistory: [],
                     forceDraft: forceDraft,
                     allowTemporary: policy.allowTemporary
@@ -510,9 +541,6 @@ public enum KnotFlowReducer {
                 guard requestID == ctx.requestID else {
                     return (state, [])
                 }
-                if case .cancelled = error {
-                    return (state, [])
-                }
                 let fallback = FallbackDraftBuilder.buildRawDraft(
                     rawInput: ctx.rawInput,
                     qaHistory: ctx.qaHistory,
@@ -563,6 +591,7 @@ public enum KnotFlowReducer {
                     requestID: reqID,
                     round: nextRound,
                     rawInput: ctx.rawInput,
+                    attachmentNames: ctx.attachments.map(\.originalFilename),
                     qaHistory: mergedQA,
                     forceDraft: forceDraft,
                     allowTemporary: policy.allowTemporary
@@ -586,6 +615,7 @@ public enum KnotFlowReducer {
                     requestID: reqID,
                     round: nextRound,
                     rawInput: ctx.rawInput,
+                    attachmentNames: ctx.attachments.map(\.originalFilename),
                     qaHistory: mergedQA,
                     forceDraft: true,
                     allowTemporary: policy.allowTemporary
@@ -654,6 +684,7 @@ public enum KnotFlowReducer {
                     requestID: reqID,
                     round: 1,
                     rawInput: ctx.rawInput,
+                    attachmentNames: ctx.attachments.map(\.originalFilename),
                     qaHistory: ctx.qaHistory,
                     forceDraft: true,
                     allowTemporary: policy.allowTemporary
@@ -733,6 +764,8 @@ public enum KnotFlowReducer {
             return "http_\(statusCode)"
         case .invalidJSON:
             return "invalid_json"
+        case .outputTruncated:
+            return "output_truncated"
         case .emptyResponse:
             return "empty_response"
         case .emptyModelList:

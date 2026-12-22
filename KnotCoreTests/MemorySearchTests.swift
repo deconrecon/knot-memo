@@ -445,4 +445,59 @@ struct MemorySearchTests {
             #expect(!key.text(.en).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
+
+    @Test("Search ranking and limit truncation match full sorted results, and loadAllMemories uses folder name for category")
+    func searchTruncationConsistencyAndFolderCategoryOverride() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Create 10 entries with varied scores and timestamps
+        for idx in 1...10 {
+            let isTitleMatch = idx % 3 == 0
+            let isTagMatch = idx % 2 == 0
+            _ = try saveSample(
+                root: root,
+                date: makeDate(day: idx, hour: 10),
+                title: isTitleMatch ? "缓存策略 \(idx)" : "普通标题 \(idx)",
+                category: "研发",
+                tags: isTagMatch ? ["缓存策略"] : ["常规"],
+                summary: "摘要 \(idx)",
+                body: "正文提到缓存策略用于测试排序与截断 \(idx)。"
+            )
+        }
+
+        let store = MemoryStore(rootDirectory: root)
+        let entries = try store.loadAllMemories()
+        let full = MemorySearch.search(MemorySearchQuery(text: "缓存策略", limit: 100), in: entries)
+        let top4 = MemorySearch.search(MemorySearchQuery(text: "缓存策略", limit: 4), in: entries)
+        #expect(full.count == 10)
+        #expect(top4 == Array(full.prefix(4)))
+
+        // Move a file whose frontmatter says `category: 工作` into folder `研发`
+        let devDir = root.appendingPathComponent("研发", isDirectory: true)
+        let movedURL = devDir.appendingPathComponent("跨目录移动.md", isDirectory: false)
+        let staleContent = """
+        ---
+        id: knot-20261215-100000-move
+        title: 跨目录移动的笔记
+        category: 工作
+        tags: []
+        summary: 测试目录优先
+        created: 2026-12-15T10:00:00+08:00
+        updated: 2026-12-15T10:00:00+08:00
+        status: organized
+        source: knot
+        ---
+
+        正文。
+        """ + "\n"
+        try staleContent.write(to: movedURL, atomically: true, encoding: .utf8)
+
+        let reloaded = try store.loadAllMemories()
+        let movedEntry = try #require(reloaded.first { $0.relativePath == "研发/跨目录移动.md" })
+        #expect(movedEntry.categoryFolder == "研发")
+        #expect(movedEntry.note.category == "研发")
+        // File on disk must not be modified by loadAllMemories
+        #expect(try String(contentsOf: movedURL, encoding: .utf8) == staleContent)
+    }
 }

@@ -43,6 +43,7 @@ public enum LLMError: Error, Equatable, Sendable {
     case httpError(statusCode: Int, message: String)
     case emptyResponse
     case invalidJSON(rawOutput: String)
+    case outputTruncated
     case emptyModelList
 }
 

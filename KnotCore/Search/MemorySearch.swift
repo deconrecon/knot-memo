@@ -144,8 +144,14 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
         let radius = snippetRadius
         let categoryFilter = normalizedCategoryFilter(query.category)
 
-        var matches: [MemorySearchResult] = []
-        matches.reserveCapacity(min(entries.count, query.limit))
+        struct ScoredCandidate {
+            let entry: StoredMemoryEntry
+            let score: Int
+            let importance: MemoryImportance
+        }
+
+        var candidates: [ScoredCandidate] = []
+        candidates.reserveCapacity(min(entries.count, query.limit))
 
         for entry in entries {
             guard isSearchableRelativePath(entry.relativePath) else {
@@ -166,8 +172,31 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
             }
 
             let weightedScore = baseScore * noteImportance.searchMultiplierPercent / 100
+            candidates.append(ScoredCandidate(
+                entry: entry,
+                score: weightedScore,
+                importance: noteImportance
+            ))
+        }
+
+        candidates.sort { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            if lhs.importance.sortRank != rhs.importance.sortRank {
+                return lhs.importance.sortRank > rhs.importance.sortRank
+            }
+            if lhs.entry.note.created != rhs.entry.note.created {
+                return lhs.entry.note.created > rhs.entry.note.created
+            }
+            return lhs.entry.relativePath < rhs.entry.relativePath
+        }
+
+        let limited = candidates.prefix(query.limit)
+        return limited.map { candidate in
+            let entry = candidate.entry
             let snippet = makeSnippet(for: entry.note, terms: terms, radius: radius)
-            matches.append(MemorySearchResult(
+            return MemorySearchResult(
                 relativePath: entry.relativePath,
                 title: entry.note.title,
                 category: entry.note.category,
@@ -175,29 +204,11 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 summary: entry.note.summary,
                 created: entry.note.created,
                 snippet: snippet,
-                score: weightedScore,
-                importance: noteImportance,
+                score: candidate.score,
+                importance: candidate.importance,
                 expires: entry.note.expires
-            ))
+            )
         }
-
-        matches.sort { lhs, rhs in
-            if lhs.score != rhs.score {
-                return lhs.score > rhs.score
-            }
-            if lhs.importance.sortRank != rhs.importance.sortRank {
-                return lhs.importance.sortRank > rhs.importance.sortRank
-            }
-            if lhs.created != rhs.created {
-                return lhs.created > rhs.created
-            }
-            return lhs.relativePath < rhs.relativePath
-        }
-
-        if matches.count > query.limit {
-            return Array(matches.prefix(query.limit))
-        }
-        return matches
     }
 
     /// Static in-memory recent query over `entries`, sorted newest-first by `created`.
@@ -211,8 +222,8 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
         guard limit > 0 else { return [] }
 
         let categoryFilter = normalizedCategoryFilter(category)
-        var items: [MemorySearchResult] = []
-        items.reserveCapacity(min(entries.count, limit))
+        var matched: [(entry: StoredMemoryEntry, importance: MemoryImportance)] = []
+        matched.reserveCapacity(min(entries.count, limit))
 
         for entry in entries {
             guard isSearchableRelativePath(entry.relativePath) else {
@@ -228,8 +239,20 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 continue
             }
 
+            matched.append((entry: entry, importance: noteImportance))
+        }
+
+        matched.sort { lhs, rhs in
+            if lhs.entry.note.created != rhs.entry.note.created {
+                return lhs.entry.note.created > rhs.entry.note.created
+            }
+            return lhs.entry.relativePath < rhs.entry.relativePath
+        }
+
+        return matched.prefix(limit).map { item in
+            let entry = item.entry
             let snippet = makeRecentSnippet(for: entry.note, maxLength: recentSnippetMaxLength)
-            items.append(MemorySearchResult(
+            return MemorySearchResult(
                 relativePath: entry.relativePath,
                 title: entry.note.title,
                 category: entry.note.category,
@@ -238,22 +261,10 @@ public final class MemorySearch: MemorySearching, @unchecked Sendable {
                 created: entry.note.created,
                 snippet: snippet,
                 score: 0,
-                importance: noteImportance,
+                importance: item.importance,
                 expires: entry.note.expires
-            ))
+            )
         }
-
-        items.sort { lhs, rhs in
-            if lhs.created != rhs.created {
-                return lhs.created > rhs.created
-            }
-            return lhs.relativePath < rhs.relativePath
-        }
-
-        if items.count > limit {
-            return Array(items.prefix(limit))
-        }
-        return items
     }
 
     // MARK: - Helpers

@@ -547,4 +547,117 @@ struct MemorySupplementTests {
         )
         #expect(indexContent.contains("二楼会议室确认方案"))
     }
+
+    @Test("User section after ## 原始记录 is excluded from rawRecord in split, mergeAI, and appendVerbatim")
+    func userSectionAfterRawRecordHandling() {
+        let date = fixedDate(day: 17, hour: 10, minute: 30)
+        let original = """
+        原始整理正文。
+
+        ## 原始记录
+
+        > 最初的原话
+
+        ## 跟进
+
+        - [ ] 下周一确认进度
+        """
+
+        // 1. split includes ## 跟进 in main, and keeps only ## 原始记录 interval in rawRecord
+        let split = MemorySupplement.split(body: original)
+        #expect(split.main == """
+        原始整理正文。
+
+        ## 跟进
+
+        - [ ] 下周一确认进度
+        """)
+        #expect(split.rawRecord == "## 原始记录\n\n> 最初的原话")
+
+        // 2. mergeAI outputs AI body + raw record (with supplement entry)
+        let merged = MemorySupplement.mergeAI(
+            originalBody: original,
+            aiMainBody: "整合后的正文。\n\n## 跟进\n\n- [ ] 下周一确认进度（已同步）",
+            supplement: "已同步给负责人",
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans,
+            originalStatus: .organized
+        )
+        #expect(merged == """
+        整合后的正文。
+
+        ## 跟进
+
+        - [ ] 下周一确认进度（已同步）
+
+        ## 原始记录
+
+        > 最初的原话
+
+        **补充 · 2026-12-17 10:30**
+        > 已同步给负责人
+        """)
+
+        // 3. appendVerbatim preserves order: original body, supplement, raw record (with entry), user section
+        let appended = MemorySupplement.appendVerbatim(
+            originalBody: original,
+            supplement: "直接追加的说明",
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans
+        )
+        #expect(appended == """
+        原始整理正文。
+
+        直接追加的说明
+
+        ## 原始记录
+
+        > 最初的原话
+
+        **补充 · 2026-12-17 10:30**
+        > 直接追加的说明
+
+        ## 跟进
+
+        - [ ] 下周一确认进度
+        """)
+    }
+
+    @Test("mergeAI restores dropped wiki-embed and assets/ links without duplicating equivalent links")
+    func mergeAIRestoresAllLocalAttachmentFormats() {
+        let date = fixedDate(day: 17, hour: 10, minute: 30)
+        let original = """
+        正文说明
+
+        ![[丢掉的图.png]]
+        ![[已保留图.png]]
+        [说明](assets/2026-12/手册.pdf)
+        ![截图](./assets/2026-12/screen.png)
+        """
+
+        // AI kept `已保留图.png` in Markdown link form and dropped the other three
+        let aiBody = """
+        整合后的正文说明
+
+        ![已保留图.png](../assets/2026-12/已保留图.png)
+        """
+
+        let merged = MemorySupplement.mergeAI(
+            originalBody: original,
+            aiMainBody: aiBody,
+            supplement: "补充细节",
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans,
+            originalStatus: .organized
+        )
+
+        #expect(merged.contains("![[丢掉的图.png]]"))
+        #expect(merged.contains("[说明](assets/2026-12/手册.pdf)"))
+        #expect(merged.contains("![截图](./assets/2026-12/screen.png)"))
+        // Equivalent link to 已保留图.png must NOT be duplicated
+        #expect(!merged.contains("![[已保留图.png]]"))
+    }
 }

@@ -660,4 +660,147 @@ struct MemorySupplementTests {
         // Equivalent link to 已保留图.png must NOT be duplicated
         #expect(!merged.contains("![[已保留图.png]]"))
     }
+
+    @Test("mergeAI restores dropped supplement attachments, avoids duplicating kept ones, and records only filenames in raw record")
+    func mergeAIWithSupplementAttachments() {
+        let date = fixedDate(day: 17, hour: 10, minute: 30)
+        let kept = AttachmentRef(relativePath: "assets/2026-12/kept.png", originalFilename: "kept.png")
+        let dropped = AttachmentRef(relativePath: "assets/2026-12/dropped.pdf", originalFilename: "dropped.pdf")
+
+        let merged = MemorySupplement.mergeAI(
+            originalBody: "原正文",
+            aiMainBody: "整合后正文\n\n![kept.png](../assets/2026-12/kept.png)",
+            supplement: "附上两份材料",
+            attachments: [kept, dropped],
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans,
+            originalStatus: .organized
+        )
+
+        #expect(merged == """
+        整合后正文
+
+        ![kept.png](../assets/2026-12/kept.png)
+
+        [dropped.pdf](../assets/2026-12/dropped.pdf)
+
+        ## 原始记录
+
+        **补充 · 2026-12-17 10:30**
+        > 附上两份材料（附件：kept.png、dropped.pdf）
+        """)
+    }
+
+    @Test("appendVerbatim writes attachment links to main body and only filenames to raw record, including attachment-only and English")
+    func appendVerbatimWithAttachments() {
+        let date = fixedDate(day: 17, hour: 10, minute: 30)
+        let img = AttachmentRef(relativePath: "assets/2026-12/shot.png", originalFilename: "shot.png")
+        let pdf = AttachmentRef(relativePath: "assets/2026-12/spec.pdf", originalFilename: "spec.pdf")
+
+        // Text + attachments (Chinese)
+        let zh = MemorySupplement.appendVerbatim(
+            originalBody: "原有正文",
+            supplement: "补充说明",
+            attachments: [img, pdf],
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans
+        )
+        #expect(zh == """
+        原有正文
+
+        补充说明
+
+        ![shot.png](../assets/2026-12/shot.png)
+        [spec.pdf](../assets/2026-12/spec.pdf)
+
+        ## 原始记录
+
+        **补充 · 2026-12-17 10:30**
+        > 补充说明（附件：shot.png、spec.pdf）
+        """)
+
+        // Image-only without text (Chinese)
+        let zhImageOnly = MemorySupplement.appendVerbatim(
+            originalBody: "原有正文",
+            supplement: "   ",
+            attachments: [img],
+            date: date,
+            timeZone: utcPlus8,
+            language: .zhHans
+        )
+        #expect(zhImageOnly == """
+        原有正文
+
+        ![shot.png](../assets/2026-12/shot.png)
+
+        ## 原始记录
+
+        **补充 · 2026-12-17 10:30**
+        > （附件：shot.png）
+        """)
+
+        // English (text + attachments and image-only)
+        let en = MemorySupplement.appendVerbatim(
+            originalBody: "Original body",
+            supplement: "Added screenshot",
+            attachments: [img, pdf],
+            date: date,
+            timeZone: utcPlus8,
+            language: .en
+        )
+        #expect(en == """
+        Original body
+
+        Added screenshot
+
+        ![shot.png](../assets/2026-12/shot.png)
+        [spec.pdf](../assets/2026-12/spec.pdf)
+
+        ## Original Record
+
+        **Supplement · 2026-12-17 10:30**
+        > Added screenshot (attachments: shot.png, spec.pdf)
+        """)
+
+        let enImageOnly = MemorySupplement.appendVerbatim(
+            originalBody: "Original body",
+            supplement: "",
+            attachments: [img],
+            date: date,
+            timeZone: utcPlus8,
+            language: .en
+        )
+        #expect(enImageOnly == """
+        Original body
+
+        ![shot.png](../assets/2026-12/shot.png)
+
+        ## Original Record
+
+        **Supplement · 2026-12-17 10:30**
+        > (attachments: shot.png)
+        """)
+    }
+
+    @Test("MemorySupplement.text includes attachment link lines for the supplement prompt")
+    func supplementPromptIncludesAttachmentLinks() {
+        let img = AttachmentRef(relativePath: "assets/2026-12/pic.png", originalFilename: "pic.png")
+        let pdf = AttachmentRef(relativePath: "assets/2026-12/doc.pdf", originalFilename: "doc.pdf")
+        let formatted = MemorySupplement.text("附上截图和文档", attachments: [img, pdf])
+        #expect(formatted == "附上截图和文档\n\n![pic.png](../assets/2026-12/pic.png)\n[doc.pdf](../assets/2026-12/doc.pdf)")
+        #expect(MemorySupplement.text("", attachments: [img]) == "![pic.png](../assets/2026-12/pic.png)")
+
+        let messages = PromptBuilder.buildSupplementMessages(
+            title: "记录",
+            currentMainBody: "正文",
+            supplement: formatted,
+            currentDate: fixedDate(),
+            timeZone: utcPlus8
+        )
+        #expect(messages[0].content.contains("![…](…)"))
+        #expect(messages[1].content.contains("![pic.png](../assets/2026-12/pic.png)"))
+        #expect(messages[1].content.contains("[doc.pdf](../assets/2026-12/doc.pdf)"))
+    }
 }

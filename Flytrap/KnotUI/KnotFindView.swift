@@ -11,12 +11,12 @@ private final class KnotFindHoverTracker {
 /// and either a two-column list/preview split or a compact empty/action state.
 struct KnotFindView: View {
     static let listWidth: CGFloat = 260
-    static let bodyHeight: CGFloat = 400
     static let searchRowHeight: CGFloat = 52
     static let categoryRowHeight: CGFloat = 36
 
     @ObservedObject var findController: KnotFindController
     @ObservedObject var settings: KnotSettingsStore
+    @ObservedObject var panelSize: KnotPanelSize
 
     var onOpenLibrarySettings: (() -> Void)? = nil
 
@@ -273,7 +273,8 @@ struct KnotFindView: View {
                 .background(KnotNoWindowDrag())
                 .background(theme.surface)
         }
-        .frame(height: Self.bodyHeight)
+        .frame(height: panelSize.height(of: .find))
+        .background(KnotResizableRegion(region: .find))
     }
 
     // MARK: - Left Column: Results List (260pt)
@@ -565,6 +566,8 @@ struct KnotFindView: View {
             get: { findController.editState?.body ?? editState.body },
             set: { findController.updateEditBody($0) }
         )
+        // Whole lines of 25pt that fit under the title; 12 at the standard height.
+        let lines = Int((panelSize.height(of: .find) - 100) / 25)
 
         return VStack(alignment: .leading, spacing: 0) {
             TextField(settings.t(.titlePlaceholder), text: titleBinding)
@@ -585,8 +588,8 @@ struct KnotFindView: View {
                 text: bodyBinding,
                 fontSize: 14,
                 lineHeightMultiple: 1.45, // KNOT-HOOK: raw Markdown reads denser than the rendered preview
-                minLines: 12,
-                maxLines: 12,
+                minLines: lines,
+                maxLines: lines,
                 textColor: theme.textNS,
                 insertionPointColor: theme.accentNS,
                 placeholder: settings.t(.bodyPlaceholder),
@@ -689,21 +692,30 @@ struct KnotFindView: View {
                 .fill(theme.line)
                 .frame(height: 1)
 
-            CapturePanelTextView(
-                text: inputBinding,
-                fontSize: 14,
-                lineHeightMultiple: 1.5,
-                minLines: 3,
-                maxLines: 6,
-                textColor: theme.textNS,
-                insertionPointColor: theme.accentNS,
-                placeholder: settings.t(.findSupplementPlaceholder),
-                placeholderColor: theme.text2NS,
-                layoutRevision: supplementInputLayoutRevision,
-                onLayoutInvalidated: { supplementInputLayoutRevision &+= 1 },
-                isEditable: !supplementState.isWorking
-            )
-            .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 10) {
+                CapturePanelTextView(
+                    text: inputBinding,
+                    fontSize: 14,
+                    lineHeightMultiple: 1.5,
+                    minLines: 3,
+                    maxLines: 6,
+                    textColor: theme.textNS,
+                    insertionPointColor: theme.accentNS,
+                    placeholder: settings.t(.findSupplementPlaceholder),
+                    placeholderColor: theme.text2NS,
+                    layoutRevision: supplementInputLayoutRevision,
+                    onLayoutInvalidated: { supplementInputLayoutRevision &+= 1 },
+                    isEditable: !supplementState.isWorking
+                )
+                .frame(maxWidth: .infinity)
+
+                KnotAttachmentStrip(
+                    attachments: supplementState.attachments,
+                    rootURL: previewRootURL,
+                    removeHelp: settings.t(.removeAttachmentHelp),
+                    onRemove: { findController.removeSupplementAttachment($0) }
+                )
+            }
             .padding(.vertical, 12)
             .padding(.horizontal, 24)
             .opacity(supplementState.isWorking ? 0.55 : 1.0)

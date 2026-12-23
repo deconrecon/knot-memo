@@ -1495,15 +1495,7 @@ public final class MemoryStore: @unchecked Sendable {
         }
 
         if !draft.attachments.isEmpty {
-            let links = draft.attachments.map { ref -> String in
-                let encodedPath = AttachmentLinks.encodePath(ref.relativePath)
-                let safeName = AttachmentLinks.escapeLinkText(ref.originalFilename)
-                if ref.isImage {
-                    return "![\(safeName)](../\(encodedPath))"
-                }
-                return "[\(safeName)](../\(encodedPath))"
-            }
-            sections.append(links.joined(separator: "\n"))
+            sections.append(draft.attachments.map(AttachmentLinks.markdownLink).joined(separator: "\n"))
         }
 
         if includeRawRecord && draft.status == .organized {

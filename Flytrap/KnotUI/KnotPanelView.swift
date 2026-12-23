@@ -53,6 +53,7 @@ struct KnotPanelView: View {
     @ObservedObject var findController: KnotFindController
     @ObservedObject var cleanupController: KnotCleanupController
     @ObservedObject var settings: KnotSettingsStore
+    @ObservedObject var panelSize: KnotPanelSize
 
     var onToggleDictation: (() -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -77,6 +78,7 @@ struct KnotPanelView: View {
             findController: findController,
             cleanupController: cleanupController,
             settings: settings,
+            panelSize: panelSize,
             textInput: $textInput,
             isLegacyAgentActive: isLegacyAgentActive,
             isDictating: appState.isDictating,
@@ -103,10 +105,13 @@ struct KnotPanelView: View {
             onCommitPendingInput: { commitPendingInput() },
             onContentSizeChange: onContentSizeChange
         )
-        .onDrop(of: [.fileURL, .url], isTargeted: $appState.isDragOver) { providers in
-            guard !findController.isActive else { return false }
-            return handleDrop(providers)
+        .onDrop(of: acceptsLinks ? [.url] : [], isTargeted: $appState.isDragOver) { providers in
+            dropLinks(providers)
         }
+        .overlay(
+            KnotFileDropArea(isTargeted: $appState.isDragOver, target: { appState.attachmentTarget })
+                .allowsHitTesting(false)
+        )
         .onAppear {
             syncInitialInput()
         }
@@ -196,57 +201,37 @@ struct KnotPanelView: View {
         return ""
     }
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard !findController.isActive else { return false }
-        let canAcceptFiles = !isLegacyAgentActive && controller.canAcceptAttachments
-        let canAcceptLinks = isLegacyAgentActive || isComposingState
-        var accepted = false
+    private var acceptsLinks: Bool {
+        !findController.isActive && (isLegacyAgentActive || isComposingState)
+    }
+
+    private func dropLinks(_ providers: [NSItemProvider]) -> Bool {
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                guard canAcceptFiles else { continue }
-                accepted = true
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, url.isFileURL else { return }
-                    Task { @MainActor in
-                        guard !findController.isActive,
-                              !isLegacyAgentActive,
-                              controller.canAcceptAttachments else { return }
-                        controller.importAttachments(from: [url])
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-                guard canAcceptLinks else { continue }
-                accepted = true
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url,
-                          url.scheme == "http" || url.scheme == "https" else { return }
-                    Task { @MainActor in
-                        guard !findController.isActive,
-                              (isLegacyAgentActive || isComposingState) else { return }
-                        let linkString = url.absoluteString
-                        if textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            textInput = linkString
-                        } else {
-                            textInput += "\n" + linkString
-                        }
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                guard let url,
+                      url.scheme == "http" || url.scheme == "https" else { return }
+                Task { @MainActor in
+                    guard acceptsLinks else { return }
+                    let linkString = url.absoluteString
+                    if textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        textInput = linkString
+                    } else {
+                        textInput += "\n" + linkString
                     }
                 }
             }
         }
-        return accepted
+        return true
     }
 }
 
 /// Shared panel shell used by both the live app (`KnotPanelView`) and offscreen `KnotDebugGallery`.
 struct KnotPanelShellView: View {
-    static let panelWidth: CGFloat = 440
-    static let findPanelWidth: CGFloat = 680
-    static let maxPanelHeight: CGFloat = 760
-
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var findController: KnotFindController
     @ObservedObject var cleanupController: KnotCleanupController
     @ObservedObject var settings: KnotSettingsStore
+    @ObservedObject var panelSize: KnotPanelSize
     @Binding var textInput: String
 
     var isLegacyAgentActive: Bool = false
@@ -294,7 +279,7 @@ struct KnotPanelShellView: View {
     }
 
     private var activePanelWidth: CGFloat {
-        isFindActive ? Self.findPanelWidth : Self.panelWidth
+        panelSize.width(isFind: isFindActive)
     }
 
     private var isThinkingOrSaving: Bool {
@@ -311,8 +296,6 @@ struct KnotPanelShellView: View {
     }
 
     var body: some View {
-        let canAcceptDrop = !isFindActive && (isLegacyAgentActive || controller.canAcceptAttachments || isComposingState)
-        let showDragHighlight = isDragOver && canAcceptDrop
         VStack(spacing: 0) {
             cleanupBanner
             toastBanner
@@ -336,7 +319,7 @@ struct KnotPanelShellView: View {
             footerBar
         }
         .frame(width: activePanelWidth)
-        .frame(maxHeight: Self.maxPanelHeight)
+        .frame(maxHeight: panelSize.maxHeight)
         .fixedSize(horizontal: false, vertical: true)
         .overlayPreferenceValue(KnotOrganizeButtonAnchorKey.self) { anchor in
             GeometryReader { proxy in
@@ -354,8 +337,8 @@ struct KnotPanelShellView: View {
         .overlay(
             RoundedRectangle(cornerRadius: theme.outerRadius, style: .continuous)
                 .strokeBorder(
-                    showDragHighlight ? theme.accent : theme.line,
-                    lineWidth: showDragHighlight ? 2 : 1
+                    isDragOver ? theme.accent : theme.line,
+                    lineWidth: isDragOver ? 2 : 1
                 )
         )
         .background(
@@ -420,6 +403,7 @@ struct KnotPanelShellView: View {
             KnotFindView(
                 findController: findController,
                 settings: settings,
+                panelSize: panelSize,
                 onOpenLibrarySettings: onOpenLibrarySettings ?? onOpenSettings
             )
         } else {
@@ -450,7 +434,8 @@ struct KnotPanelShellView: View {
                 KnotPreviewView(
                     context: ctx,
                     controller: controller,
-                    settings: settings
+                    settings: settings,
+                    panelSize: panelSize
                 )
 
             case .saving(let ctx):
@@ -518,64 +503,24 @@ struct KnotPanelShellView: View {
                 placeholder: settings.t(.inputPlaceholder),
                 placeholderColor: theme.text2NS,
                 layoutRevision: composingLayoutRevision,
-                onLayoutInvalidated: { composingLayoutRevision &+= 1 }
+                onLayoutInvalidated: { composingLayoutRevision &+= 1 },
+                minHeight: panelSize.height(of: .input)
             )
             .frame(maxWidth: .infinity)
+            .background(KnotResizableRegion(region: .input))
 
-            if !attachments.isEmpty {
-                KnotFlowChipsLayout(spacing: 6, lineSpacing: 6) {
-                    ForEach(attachments, id: \.relativePath) { ref in
-                        attachmentItemView(ref)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func attachmentItemView(_ ref: AttachmentRef) -> some View {
-        if ref.isImage,
-           let rootURL = settings.rootDirectoryURL,
-           let image = KnotAttachmentImageCache.image(
-               at: rootURL.appendingPathComponent(ref.relativePath, isDirectory: false)
-           ) {
-            KnotAttachmentThumbnailView(
-                image: image,
+            KnotAttachmentStrip(
+                attachments: attachments,
+                rootURL: settings.rootDirectoryURL,
                 removeHelp: settings.t(.removeAttachmentHelp),
-                onRemove: { controller.send(.removeAttachment(ref)) }
+                onRemove: { controller.send(.removeAttachment($0)) }
             )
-        } else {
-            attachmentChip(ref)
         }
-    }
-
-    private func attachmentChip(_ ref: AttachmentRef) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: ref.isImage ? "photo" : "doc")
-                .font(.system(size: 11))
-                .foregroundColor(theme.text2)
-            Text(ref.originalFilename)
-                .font(.system(size: 11.5))
-                .foregroundColor(theme.text)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 160, alignment: .leading)
-            Button(action: { controller.send(.removeAttachment(ref)) }) {
-                Text(verbatim: "×")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(theme.text2)
-            }
-            .buttonStyle(.plain)
-            .help(settings.t(.removeAttachmentHelp))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .knotChipStyle()
     }
 
     private func readonlyInputArea(text: String) -> some View {
         let display = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minHeight = panelSize.height(of: .input)
         return ScrollView {
             Text(display.isEmpty ? settings.t(.inputPlaceholder) : display)
                 .font(.system(size: 15))
@@ -584,7 +529,7 @@ struct KnotPanelShellView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxHeight: 240)
+        .frame(minHeight: minHeight, maxHeight: max(240, minHeight), alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -1429,44 +1374,6 @@ private struct KnotThinkingElapsedText: View {
         Text(verbatim: String(format: "%.1fs", seconds))
             .font(.system(size: 12, design: .monospaced))
             .foregroundColor(theme.text2)
-    }
-}
-
-/// 40×40 image attachment thumbnail with rounded corners, 1pt line border, and hover-revealed × remove button.
-private struct KnotAttachmentThumbnailView: View {
-    let image: NSImage
-    let removeHelp: String
-    let onRemove: () -> Void
-
-    @Environment(\.knotTheme) private var theme
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Image(nsImage: image)
-            .resizable()
-            .scaledToFill()
-            .frame(width: 40, height: 40)
-            .clipShape(RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
-                    .strokeBorder(theme.line, lineWidth: 1)
-            )
-            .overlay(alignment: .topTrailing) {
-                if isHovered {
-                    Button(action: onRemove) {
-                        Text(verbatim: "×")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 15, height: 15)
-                            .background(Circle().fill(Color.black.opacity(0.68)))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(2)
-                    .help(removeHelp)
-                }
-            }
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
     }
 }
 

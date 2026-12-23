@@ -395,13 +395,17 @@ public enum KnotFlowReducer {
                 guard hasContent else {
                     return (state, [])
                 }
+                // Question ids start over at r1-q1, so files must not stay tied to earlier questions.
+                let attachments = ctx.attachments.map {
+                    AttachmentRef(relativePath: $0.relativePath, originalFilename: $0.originalFilename)
+                }
                 let reqID = ctx.lastRequestID + 1
                 let forceDraft = (policy.maxGrillRounds == 0)
                 let thinking = ThinkingContext(
                     requestID: reqID,
                     round: 1,
                     rawInput: ctx.rawInput,
-                    attachments: ctx.attachments,
+                    attachments: attachments,
                     qaHistory: [],
                     forceDraft: forceDraft
                 )
@@ -409,7 +413,7 @@ public enum KnotFlowReducer {
                     requestID: reqID,
                     round: 1,
                     rawInput: ctx.rawInput,
-                    attachmentNames: ctx.attachments.map(\.originalFilename),
+                    attachmentNames: attachments.map(\.originalFilename),
                     qaHistory: [],
                     forceDraft: forceDraft,
                     allowTemporary: policy.allowTemporary
@@ -573,8 +577,28 @@ public enum KnotFlowReducer {
                 ctx.answers[index] = text
                 return (.grilling(ctx), [.persist])
 
+            case .addAttachment(let ref):
+                if !ctx.attachments.contains(ref) {
+                    ctx.attachments.append(ref)
+                }
+                return (.grilling(ctx), [.persist])
+
+            case .removeAttachment(let ref):
+                let existed = ctx.attachments.contains(ref)
+                ctx.attachments.removeAll { $0 == ref }
+                var effects: [KnotEffect] = [.persist]
+                if existed {
+                    effects.append(.deleteAttachments([ref]))
+                }
+                return (.grilling(ctx), effects)
+
             case .submitAnswers:
-                let newTurns = collectAnsweredTurns(questions: ctx.questions, answers: ctx.answers)
+                let newTurns = collectAnsweredTurns(
+                    questions: ctx.questions,
+                    answers: ctx.answers,
+                    attachments: ctx.attachments,
+                    language: policy.language
+                )
                 let mergedQA = ctx.qaHistory + newTurns
                 let nextRound = ctx.round + 1
                 let reqID = ctx.lastRequestID + 1
@@ -599,7 +623,12 @@ public enum KnotFlowReducer {
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 
             case .skipGrilling:
-                let partialTurns = collectAnsweredTurns(questions: ctx.questions, answers: ctx.answers)
+                let partialTurns = collectAnsweredTurns(
+                    questions: ctx.questions,
+                    answers: ctx.answers,
+                    attachments: ctx.attachments,
+                    language: policy.language
+                )
                 let mergedQA = ctx.qaHistory + partialTurns
                 let nextRound = ctx.round + 1
                 let reqID = ctx.lastRequestID + 1
@@ -623,7 +652,12 @@ public enum KnotFlowReducer {
                 return (.thinking(thinking), [.persist, .callLLM(req)])
 
             case .saveRaw:
-                let partialTurns = collectAnsweredTurns(questions: ctx.questions, answers: ctx.answers)
+                let partialTurns = collectAnsweredTurns(
+                    questions: ctx.questions,
+                    answers: ctx.answers,
+                    attachments: ctx.attachments,
+                    language: policy.language
+                )
                 let mergedQA = ctx.qaHistory + partialTurns
                 let rawDraft = FallbackDraftBuilder.buildRawDraft(
                     rawInput: ctx.rawInput,
@@ -654,7 +688,25 @@ public enum KnotFlowReducer {
 
         case .preview(var ctx):
             switch event {
-            case .updateDraft(let draft):
+            case .addAttachment(let ref):
+                if !ctx.attachments.contains(ref) {
+                    ctx.attachments.append(ref)
+                }
+                ctx.draft.attachments = ctx.attachments
+                return (.preview(ctx), [.persist])
+
+            case .removeAttachment(let ref):
+                let existed = ctx.attachments.contains(ref)
+                ctx.attachments.removeAll { $0 == ref }
+                ctx.draft.attachments = ctx.attachments
+                var effects: [KnotEffect] = [.persist]
+                if existed {
+                    effects.append(.deleteAttachments([ref]))
+                }
+                return (.preview(ctx), effects)
+
+            case .updateDraft(var draft):
+                draft.attachments = ctx.attachments
                 ctx.draft = draft
                 ctx.lastSaveError = nil
                 return (.preview(ctx), [.persist])
@@ -742,13 +794,17 @@ public enum KnotFlowReducer {
 
     private static func collectAnsweredTurns(
         questions: [GrillQuestion],
-        answers: [String]
+        answers: [String],
+        attachments: [AttachmentRef],
+        language: ResolvedLanguage
     ) -> [QATurn] {
         var turns: [QATurn] = []
         for (idx, question) in questions.enumerated() {
-            let answer = idx < answers.count
+            let text = idx < answers.count
                 ? answers[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
+            let questionAttachments = attachments.filter { $0.questionID == question.id }
+            let answer = AttachmentLinks.naming(questionAttachments, after: text, language: language)
             if !answer.isEmpty {
                 turns.append(QATurn(question: question.prompt, answer: answer))
             }

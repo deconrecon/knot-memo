@@ -76,7 +76,10 @@ struct KnotQuestionsView: View {
     private func questionRow(index: Int, question: GrillQuestion) -> some View {
         let isFocused = (activeIndex == index)
         let answerText = context.answers.indices.contains(index) ? context.answers[index] : ""
-        let isUnreached = index > activeIndex && answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let questionAttachments = context.attachments.filter { $0.questionID == question.id }
+        let isUnreached = index > activeIndex
+            && answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && questionAttachments.isEmpty
 
         return VStack(alignment: .leading, spacing: 6) {
             Text(question.prompt)
@@ -85,6 +88,14 @@ struct KnotQuestionsView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             themedAnswerField(index: index, isFocused: isFocused)
+
+            KnotAttachmentStrip(
+                attachments: questionAttachments,
+                rootURL: settings.rootDirectoryURL,
+                removeHelp: settings.t(.removeAttachmentHelp),
+                onRemove: { controller.send(.removeAttachment($0)) }
+            )
+            .padding(.top, 2)
         }
     }
 

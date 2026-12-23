@@ -69,10 +69,13 @@ public struct AttachmentRef: Codable, Equatable, Hashable, Sendable {
     /// Relative path under the memory root directory (e.g. `assets/2026-12/photo.png`).
     public let relativePath: String
     public let originalFilename: String
+    /// The follow-up question this file answers.
+    public var questionID: String?
 
-    public init(relativePath: String, originalFilename: String) {
+    public init(relativePath: String, originalFilename: String, questionID: String? = nil) {
         self.relativePath = relativePath
         self.originalFilename = originalFilename
+        self.questionID = questionID
     }
 
     public var isImage: Bool {

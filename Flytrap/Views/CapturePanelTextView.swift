@@ -166,6 +166,8 @@ struct CapturePanelTextView: NSViewRepresentable {
     var startsAtTop: Bool = false
     /// KNOT-HOOK: allow disabling editing while an AI supplement request is in flight
     var isEditable: Bool = true
+    /// KNOT-HOOK: how tall the user dragged the box; it still grows with longer text
+    var minHeight: CGFloat = 0
 
     // KNOT-HOOK: diagnostic counter tracking how many times makeNSView has been invoked
     static var makeNSViewCount: Int = 0
@@ -346,8 +348,8 @@ struct CapturePanelTextView: NSViewRepresentable {
         // not fontSize × multiple (24), so the field no longer jumps taller on the first keystroke.
         let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
         let singleLineHeight = ceil(layoutManager.defaultLineHeight(for: font) * lineHeightMultiple)
-        let minHeight = singleLineHeight * CGFloat(max(minLines, 1))
-        let maxHeight = singleLineHeight * CGFloat(max(maxLines, minLines))
+        let minHeight = max(singleLineHeight * CGFloat(max(minLines, 1)), self.minHeight) // KNOT-HOOK
+        let maxHeight = max(singleLineHeight * CGFloat(max(maxLines, minLines)), minHeight) // KNOT-HOOK
 
         // KNOT-HOOK: speculative SwiftUI sizing passes must not mutate the live text view,
         // text container, scroller visibility, scroll position, or selection.

@@ -8,6 +8,16 @@ import KnotCore
 /// - `![](assets/...)` / `![](../assets/...)` links stripped from prose and collected for thumbnails
 @MainActor
 enum KnotMarkdownBlocks {
+    struct Table: Equatable {
+        /// Raw values are how the delimiter row writes them.
+        enum Alignment: String { case standard = "---", left = ":---", center = ":---:", right = "---:" }
+
+        let alignments: [Alignment]
+        let header: [String]
+        /// Every row has as many cells as the header.
+        let rows: [[String]]
+    }
+
     enum Block: Identifiable {
         case heading(id: Int, text: AttributedString)
         case rawRecordHeading(id: Int, text: String)
@@ -17,6 +27,7 @@ enum KnotMarkdownBlocks {
         case indentedLine(id: Int, text: AttributedString, indentLevel: Int)
         case blockquote(id: Int, text: AttributedString)
         case codeBlock(id: Int, code: String)
+        case table(id: Int, table: Table)
 
         var id: Int {
             switch self {
@@ -27,7 +38,8 @@ enum KnotMarkdownBlocks {
                  .listItem(let id, _, _, _),
                  .indentedLine(let id, _, _),
                  .blockquote(let id, _),
-                 .codeBlock(let id, _):
+                 .codeBlock(let id, _),
+                 .table(let id, _):
                 return id
             }
         }
@@ -110,6 +122,13 @@ enum KnotMarkdownBlocks {
         var blankBefore: Set<Int> = []
         var pendingBlank = false
         var openBlockHadBlank = false // the paragraph or code block still being collected
+        var tableEnd = 0 // lines before it belong to a table that is already added
+
+        func collectImages(_ paths: [String]) {
+            for path in paths where seenImages.insert(path).inserted {
+                imagePaths.append(path)
+            }
+        }
 
         func appendBlock(_ block: Block, afterBlank: Bool? = nil) {
             if afterBlank ?? pendingBlank {
@@ -158,12 +177,13 @@ enum KnotMarkdownBlocks {
                 break
             }
 
+            if lineIndex < tableEnd {
+                continue
+            }
+
             // Extract `![](assets/...)` or `![](../assets/...)` image links
             let (lineWithoutImages, extractedPaths) = extractAssetImages(from: rawLine)
-            for path in extractedPaths where !seenImages.contains(path) {
-                seenImages.insert(path)
-                imagePaths.append(path)
-            }
+            collectImages(extractedPaths)
 
             // KNOT-HOOK: interactive task items outside code blocks and raw record section
             if region != .rawRecord, let task = tasksByLine[lineIndex] {
@@ -238,6 +258,16 @@ enum KnotMarkdownBlocks {
                     indentLevel: indentLevel
                 ))
                 nextID += 1
+                continue
+            }
+
+            // Tables (a header row, then a delimiter row)
+            if let found = parseTable(lines, from: lineIndex, isTask: { region != .rawRecord && tasksByLine[$0] != nil }) {
+                flushParagraph()
+                appendBlock(.table(id: nextID, table: found.table))
+                nextID += 1
+                collectImages(found.images)
+                tableEnd = found.end
                 continue
             }
 
@@ -351,5 +381,76 @@ enum KnotMarkdownBlocks {
         let body = nsLine.substring(with: match.range(at: 3))
         let indent = countLeadingSpaces(leadingStr) / 2
         return (indent, marker, body)
+    }
+
+    /// The table whose header is line `start`; `end` is the first line after it.
+    private static func parseTable(
+        _ lines: [String],
+        from start: Int,
+        isTask: (Int) -> Bool
+    ) -> (table: Table, images: [String], end: Int)? {
+        var images: [String] = []
+        func cells(at index: Int) -> [String]? {
+            let (line, paths) = extractAssetImages(from: lines[index])
+            images += paths
+            return tableCells(line)
+        }
+        guard start + 1 < lines.count, let alignments = parseDelimiterRow(lines[start + 1]),
+              let header = cells(at: start), header.count == alignments.count else { return nil }
+
+        var rows: [[String]] = []
+        var end = start + 2
+        while end < lines.count, !isTask(end), !startsOtherBlock(lines[end]), let row = cells(at: end) {
+            rows.append(Array((row + Array(repeating: "", count: header.count)).prefix(header.count)))
+            end += 1
+        }
+        return (Table(alignments: alignments, header: header, rows: rows), images, end)
+    }
+
+    private static func startsOtherBlock(_ line: String) -> Bool {
+        var fence = MarkdownFenceTracker()
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return fence.consume(line) == .fenceDelimiter || trimmed.hasPrefix(">") || parseHeading(trimmed) != nil
+            || parseUnorderedList(line) != nil || parseOrderedList(line) != nil
+    }
+
+    /// The cells of a table row, or nil when the line has no unescaped `|`.
+    private static func tableCells(_ line: String) -> [String]? {
+        var cells = [""]
+        var isEscaped = false
+        for character in line.trimmingCharacters(in: .whitespaces) {
+            if isEscaped {
+                // Only `\|` is the table's own; other escapes are left to the inline parser.
+                cells[cells.count - 1] += character == "|" ? "|" : "\\\(character)"
+                isEscaped = false
+            } else if character == "\\" {
+                isEscaped = true
+            } else if character == "|" {
+                cells.append("")
+            } else {
+                cells[cells.count - 1].append(character)
+            }
+        }
+        if isEscaped {
+            cells[cells.count - 1] += "\\"
+        }
+        guard cells.count > 1 else { return nil }
+        // An outer `|` leaves an empty string at its end of the line.
+        if cells.first == "" { cells.removeFirst() }
+        if cells.last == "" { cells.removeLast() }
+        return cells.isEmpty ? nil : cells.map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func parseDelimiterRow(_ line: String) -> [Table.Alignment]? {
+        guard let cells = tableCells(line),
+              cells.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil }) else { return nil }
+        return cells.map { cell in
+            switch (cell.hasPrefix(":"), cell.hasSuffix(":")) {
+            case (true, true): return .center
+            case (true, false): return .left
+            case (false, true): return .right
+            case (false, false): return .standard
+            }
+        }
     }
 }

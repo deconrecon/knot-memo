@@ -6,7 +6,7 @@ import KnotCore
 /// Coordinates Knot panel state transitions via `KnotFlowReducer` and executes side effects
 /// (LLM requests, disk persistence, attachment cleanup, index rebuilding, and Finder reveal).
 @MainActor
-final class KnotFlowController: ObservableObject {
+final class KnotFlowController: ObservableObject, KnotAttachmentTarget {
     @Published private(set) var state: KnotFlowState
     @Published var toastMessage: String?
     @Published var toastIsError: Bool = false
@@ -88,17 +88,27 @@ final class KnotFlowController: ObservableObject {
     }
 
     var canAcceptAttachments: Bool {
-        if case .composing = state {
+        switch state {
+        case .composing, .grilling, .preview:
             return true
+        case .thinking, .saving:
+            return false
         }
-        return false
+    }
+
+    private var focusedGrillingQuestionID: String? {
+        guard case .grilling(let ctx) = state,
+              ctx.questions.indices.contains(grillingFocusedIndex) else {
+            return nil
+        }
+        return ctx.questions[grillingFocusedIndex].id
     }
 
     // MARK: - Event Dispatch
 
     private static func isDeferrableSubmitEvent(_ event: KnotFlowEvent) -> Bool {
         switch event {
-        case .submitToAI, .saveRaw, .confirmSave:
+        case .submitToAI, .saveRaw, .submitAnswers, .skipGrilling, .regenerate, .confirmSave:
             return true
         default:
             return false
@@ -274,36 +284,31 @@ final class KnotFlowController: ObservableObject {
         send(.updateInput(text))
     }
 
-    /// Copies dropped files into `<root>/assets/YYYY-MM/` and attaches them to the composing draft.
-    func importAttachments(from urls: [URL]) {
+    /// Copies dropped files or pasted images into `<root>/assets/YYYY-MM/` and attaches them to the current draft.
+    func importAttachments(_ sources: [KnotAttachmentSource]) {
         guard canAcceptAttachments else { return }
         guard let rootURL = resolveExistingRootDirectoryURL() else { return }
 
-        var fileURLs: [URL] = []
-        var skippedFolder = false
-        for url in urls {
-            let resolvedURL = url.resolvingSymlinksInPath()
-            let values = try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-            if values?.isDirectory == true && values?.isPackage != true {
-                skippedFolder = true
-                continue
-            }
-            fileURLs.append(url)
-        }
-
-        if skippedFolder {
+        let (accepted, skippedFolders) = KnotAttachmentSource.excludingFolders(sources)
+        if skippedFolders {
             showToast(settingsStore.t(.errorFolderAttachmentUnsupported), isError: true)
         }
-        guard !fileURLs.isEmpty else { return }
+        guard !accepted.isEmpty else { return }
 
         let session = draftSessionGeneration
+        // Capture the focused question now so switching questions mid-copy cannot misbind the file.
+        let targetQuestionID = focusedGrillingQuestionID
         pendingAttachmentTaskCount += 1
 
         Task { [weak self] in
             let outcomes: [Result<AttachmentRef, Error>] = await Task.detached(priority: .userInitiated) {
                 let store = MemoryStore(rootDirectory: rootURL)
-                return fileURLs.map { url in
-                    Result { try store.importAttachment(from: url) }
+                return accepted.map { source in
+                    Result {
+                        var ref = try source.importInto(store)
+                        ref.questionID = targetQuestionID
+                        return ref
+                    }
                 }
             }.value
 
@@ -357,62 +362,6 @@ final class KnotFlowController: ObservableObject {
                let currentRoot = self.settingsStore.rootDirectoryURL,
                currentRoot.standardizedFileURL != rootURL.standardizedFileURL {
                 self.startAttachmentMigrationIfNeeded(to: currentRoot)
-            }
-        }
-    }
-
-    /// Writes pasted PNG image data into `<root>/assets/YYYY-MM/` and attaches it to the composing draft.
-    func importPastedImage(data: Data) {
-        guard canAcceptAttachments else { return }
-        guard let rootURL = resolveExistingRootDirectoryURL() else { return }
-
-        let session = draftSessionGeneration
-        pendingAttachmentTaskCount += 1
-
-        Task { [weak self] in
-            let outcome: Result<AttachmentRef, Error> = await Task.detached(priority: .userInitiated) {
-                let store = MemoryStore(rootDirectory: rootURL)
-                return Result { try store.importAttachment(data: data, fileExtension: "png") }
-            }.value
-
-            guard let self else {
-                if case .success(let ref) = outcome {
-                    Task.detached(priority: .utility) {
-                        let store = MemoryStore(rootDirectory: rootURL)
-                        _ = try? store.deleteUnreferencedAttachments([ref])
-                    }
-                }
-                return
-            }
-
-            defer {
-                self.finishAttachmentTask()
-            }
-
-            guard self.draftSessionGeneration == session, self.canAcceptAttachments else {
-                if case .success(let ref) = outcome {
-                    self.deleteUnreferencedAttachments([ref], in: rootURL)
-                }
-                return
-            }
-
-            switch outcome {
-            case .success(let ref):
-                if !self.isMigratingAttachments {
-                    self.attachmentLibraryURL = rootURL
-                }
-                self.send(.addAttachment(ref))
-                if self.pendingAttachmentTaskCount == 1,
-                   let currentRoot = self.settingsStore.rootDirectoryURL,
-                   currentRoot.standardizedFileURL != rootURL.standardizedFileURL {
-                    self.startAttachmentMigrationIfNeeded(to: currentRoot)
-                }
-            case .failure(let error):
-                self.deferredSubmitEvent = nil
-                self.showToast(
-                    self.settingsStore.tf(.errorAttachmentImportFailed, error.localizedDescription),
-                    isError: true
-                )
             }
         }
     }
@@ -960,7 +909,8 @@ final class KnotFlowController: ObservableObject {
                         let imported = try targetStore.importAttachment(from: srcURL)
                         return AttachmentRef(
                             relativePath: imported.relativePath,
-                            originalFilename: ref.originalFilename
+                            originalFilename: ref.originalFilename,
+                            questionID: ref.questionID
                         )
                     }
                     return (oldRef: ref, outcome: outcome)

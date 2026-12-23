@@ -7,7 +7,7 @@ import KnotCore
 /// category and To-Do filtering, inline task toggling, Markdown editing, list selection,
 /// preview lookup, and keyboard actions.
 @MainActor
-final class KnotFindController: ObservableObject {
+final class KnotFindController: ObservableObject, KnotAttachmentTarget {
     nonisolated static let maxSearchResults = 50
     nonisolated static let recentResultsLimit = 8
     static let searchDebounceNanoseconds: UInt64 = 120_000_000
@@ -24,6 +24,8 @@ final class KnotFindController: ObservableObject {
         var rootURL: URL? = nil
         /// KNOT-HOOK: the body came from an AI supplement, so the kept version is labelled as such
         var isFromSupplement: Bool = false
+        /// Files that came with the supplement; those the edited memory no longer links to are deleted.
+        var attachments: [AttachmentRef] = []
 
         var hasChanges: Bool {
             title != originalTitle || body != originalBody || summaryOverride != nil
@@ -32,16 +34,19 @@ final class KnotFindController: ObservableObject {
 
     // KNOT-HOOK: Find supplement state persisted on the controller across panel hide/show
     struct SupplementState: Equatable {
+        /// Lets a file that finished copying find out whether its supplement is still open.
+        let id = UUID()
         let relativePath: String
         let originalTitle: String
         let originalBody: String
         let originalStatus: MemoryStatus
         var input: String
+        var attachments: [AttachmentRef] = []
         var isWorking: Bool = false
         var rootURL: URL? = nil
 
         var hasInput: Bool {
-            !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         }
     }
 
@@ -219,6 +224,10 @@ final class KnotFindController: ObservableObject {
     private var entryLoadTargetPath: String? = nil
     private var supplementTask: Task<Void, Never>?
     private var supplementRequestID: Int = 0
+    private enum SupplementSubmit { case ai, verbatim }
+    private var pendingAttachmentTaskCount: Int = 0
+    /// Submit that waits for files still being copied.
+    private var deferredSupplementSubmit: SupplementSubmit? = nil
     private var historyTask: Task<Void, Never>?
     private var historyGeneration: Int = 0
     private var toastTimer: Timer?
@@ -283,6 +292,11 @@ final class KnotFindController: ObservableObject {
 
     var isSupplementing: Bool {
         supplementState != nil
+    }
+
+    var canAcceptAttachments: Bool {
+        guard let state = supplementState else { return false }
+        return !state.isWorking && !isAppendingSupplement
     }
 
     /// True while editing or supplementing a memory (blocks navigation, filtering, deletion, task toggling, and leaving Find).
@@ -1354,10 +1368,13 @@ final class KnotFindController: ObservableObject {
 
     func cancelEditing() {
         guard editState?.isSaving != true else { return }
+        let orphaned = editState?.attachments ?? []
+        let rootURL = editState?.rootURL ?? settingsStore.rootDirectoryURL
         clearPendingDiscardEditConfirmation(clearHintToast: true)
         editState = nil
         onDidEndEditing?() // KNOT-HOOK
         requestSearchFocus(selectAll: false)
+        deleteUnreferencedAttachments(orphaned, in: rootURL)
     }
 
     func saveEditing() {
@@ -1384,7 +1401,7 @@ final class KnotFindController: ObservableObject {
                 )
                 let store = MemoryStore(rootDirectory: rootURL)
                 return Result {
-                    try store.updateMemoryAndRebuildIndex(
+                    let result = try store.updateMemoryAndRebuildIndex(
                         relativePath: state.relativePath,
                         expectedBody: state.originalBody,
                         newTitle: newTitleToSave,
@@ -1396,6 +1413,8 @@ final class KnotFindController: ObservableObject {
                         language: languageSnapshot,
                         history: MemoryHistoryContext(action: state.isFromSupplement ? .supplement : .edit)
                     )
+                    _ = try? store.deleteUnreferencedAttachments(state.attachments)
+                    return result
                 }
             }.value
 
@@ -1467,8 +1486,86 @@ final class KnotFindController: ObservableObject {
         clearPendingDiscardSupplementConfirmation(clearHintToast: true)
     }
 
+    func importAttachments(_ sources: [KnotAttachmentSource]) {
+        guard canAcceptAttachments, let supplement = supplementState else { return }
+        guard let rootURL = supplement.rootURL ?? settingsStore.rootDirectoryURL else {
+            showToast(settingsStore.t(.errorMissingRootDirectory), isError: true)
+            return
+        }
+        guard MemoryStore(rootDirectory: rootURL).libraryExists else {
+            showToast(settingsStore.t(.errorLibraryMissing), isError: true, showSettingsAction: true)
+            return
+        }
+
+        let (accepted, skippedFolders) = KnotAttachmentSource.excludingFolders(sources)
+        if skippedFolders {
+            showToast(settingsStore.t(.errorFolderAttachmentUnsupported), isError: true)
+        }
+        guard !accepted.isEmpty else { return }
+
+        pendingAttachmentTaskCount += 1
+        Task {
+            let outcomes: [Result<AttachmentRef, Error>] = await Task.detached(priority: .userInitiated) {
+                let store = MemoryStore(rootDirectory: rootURL)
+                return accepted.map { source in Result { try source.importInto(store) } }
+            }.value
+            defer { finishAttachmentTask() }
+
+            // Submitting waits for the copy, so the supplement is either untouched or gone.
+            guard var current = supplementState, current.id == supplement.id else {
+                deleteUnreferencedAttachments(outcomes.compactMap { try? $0.get() }, in: rootURL)
+                return
+            }
+            for outcome in outcomes {
+                switch outcome {
+                case .success(let ref):
+                    current.attachments.append(ref)
+                case .failure(let error):
+                    deferredSupplementSubmit = nil
+                    showToast(settingsStore.tf(.errorAttachmentImportFailed, error.localizedDescription), isError: true)
+                }
+            }
+            supplementState = current
+            clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+        }
+    }
+
+    func removeSupplementAttachment(_ ref: AttachmentRef) {
+        guard canAcceptAttachments, var current = supplementState else { return }
+        current.attachments.removeAll { $0 == ref }
+        supplementState = current
+        clearPendingDiscardSupplementConfirmation(clearHintToast: true)
+        deleteUnreferencedAttachments([ref], in: current.rootURL ?? settingsStore.rootDirectoryURL)
+    }
+
+    /// For "discard and quit": waits for the deletion, because the app ends right after.
+    func discardUnsavedAttachments() {
+        let attachments = supplementState?.attachments ?? editState?.attachments ?? []
+        guard let rootURL = supplementState?.rootURL ?? editState?.rootURL ?? settingsStore.rootDirectoryURL else { return }
+        _ = try? MemoryStore(rootDirectory: rootURL).deleteUnreferencedAttachments(attachments)
+    }
+
+    private func finishAttachmentTask() {
+        pendingAttachmentTaskCount -= 1
+        guard pendingAttachmentTaskCount == 0, let submit = deferredSupplementSubmit else { return }
+        deferredSupplementSubmit = nil
+        switch submit {
+        case .ai: submitSupplementToAI()
+        case .verbatim: appendSupplementVerbatim()
+        }
+    }
+
+    private func deleteUnreferencedAttachments(_ attachments: [AttachmentRef], in rootURL: URL?) {
+        guard !attachments.isEmpty, let rootURL else { return }
+        Task.detached(priority: .userInitiated) {
+            let store = MemoryStore(rootDirectory: rootURL)
+            _ = try? store.deleteUnreferencedAttachments(attachments)
+        }
+    }
+
     func handleSupplementEscape() {
         guard !isAppendingSupplement, var state = supplementState else { return }
+        deferredSupplementSubmit = nil
         if state.isWorking {
             supplementRequestID &+= 1
             supplementTask?.cancel()
@@ -1495,6 +1592,9 @@ final class KnotFindController: ObservableObject {
 
     func cancelSupplement() {
         guard !isAppendingSupplement else { return }
+        let orphaned = supplementState?.attachments ?? []
+        let rootURL = supplementState?.rootURL ?? settingsStore.rootDirectoryURL
+        deferredSupplementSubmit = nil
         supplementRequestID &+= 1
         supplementTask?.cancel()
         supplementTask = nil
@@ -1502,10 +1602,16 @@ final class KnotFindController: ObservableObject {
         supplementState = nil
         onDidEndEditing?() // KNOT-HOOK
         requestSearchFocus(selectAll: false)
+        deleteUnreferencedAttachments(orphaned, in: rootURL)
     }
 
     func submitSupplementToAI() {
         guard !isAppendingSupplement, var state = supplementState, !state.isWorking else { return }
+        if pendingAttachmentTaskCount > 0 {
+            deferredSupplementSubmit = .ai
+            showToast(settingsStore.t(.statusAttachmentsCopying), isError: false)
+            return
+        }
         guard state.hasInput else {
             let msg = settingsStore.t(.errorEmptyInput)
             showToast(msg, isError: true)
@@ -1542,7 +1648,7 @@ final class KnotFindController: ObservableObject {
         let timeZone = TimeZone.current
         let originalTitle = state.originalTitle
         let mainBody = MemorySupplement.split(body: state.originalBody).main
-        let supplementText = state.input
+        let supplementText = MemorySupplement.text(state.input, attachments: state.attachments)
 
         // Intentionally detached from view lifecycle so hiding the panel keeps the request running.
         supplementTask = Task { [weak self] in
@@ -1568,6 +1674,7 @@ final class KnotFindController: ObservableObject {
                         originalBody: current.originalBody,
                         aiMainBody: result.body,
                         supplement: current.input,
+                        attachments: current.attachments,
                         date: now,
                         timeZone: timeZone,
                         language: languageSnapshot,
@@ -1586,7 +1693,8 @@ final class KnotFindController: ObservableObject {
                         body: mergedBody,
                         summaryOverride: summaryOverride,
                         rootURL: current.rootURL,
-                        isFromSupplement: true
+                        isFromSupplement: true,
+                        attachments: current.attachments
                     )
                     self.showToast(
                         self.settingsStore.t(.findSupplementMergedToast),
@@ -1620,6 +1728,11 @@ final class KnotFindController: ObservableObject {
 
     func appendSupplementVerbatim() {
         guard !isAppendingSupplement, var state = supplementState, !state.isWorking else { return }
+        if pendingAttachmentTaskCount > 0 {
+            deferredSupplementSubmit = .verbatim
+            showToast(settingsStore.t(.statusAttachmentsCopying), isError: false)
+            return
+        }
         guard state.hasInput else {
             showToast(settingsStore.t(.errorEmptyInput), isError: true)
             return
@@ -1637,6 +1750,7 @@ final class KnotFindController: ObservableObject {
         let appendedBody = MemorySupplement.appendVerbatim(
             originalBody: state.originalBody,
             supplement: state.input,
+            attachments: state.attachments,
             date: Date(),
             timeZone: .current,
             language: languageSnapshot

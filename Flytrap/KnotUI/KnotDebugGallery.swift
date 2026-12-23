@@ -101,13 +101,15 @@ enum KnotDebugGallery {
             settingsStore: settings,
             findController: findController
         )
+        let panelSize = KnotPanelSize(defaults: nil)
 
         let findTempRoot = tempRoot.appendingPathComponent("find-vault", isDirectory: true)
         try? FileManager.default.createDirectory(at: findTempRoot, withIntermediateDirectories: true)
         let findEntries = populateFindSampleVault(at: findTempRoot)
         let historyRoot = tempRoot.appendingPathComponent("history-vault", isDirectory: true)
         try? FileManager.default.createDirectory(at: historyRoot, withIntermediateDirectories: true)
-        let findSamples = makeFindSamples(entries: findEntries) + makeHistorySamples(at: historyRoot)
+        let findSamples = makeFindSamples(entries: findEntries, rootDirectory: findTempRoot)
+            + makeHistorySamples(at: historyRoot)
 
         let samples = makeSamples(settings: settings, rootDirectory: tempRoot)
         let themes: [(AppTheme, String)] = [
@@ -151,6 +153,7 @@ enum KnotDebugGallery {
                         findController: findController,
                         cleanupController: cleanupController,
                         settings: settings,
+                        panelSize: panelSize,
                         textInput: .constant(sample.textInput),
                         isPanelPinned: sample.isPanelPinned,
                         fixedThinkingElapsed: sample.fixedThinkingElapsed,
@@ -164,7 +167,7 @@ enum KnotDebugGallery {
                     let fileURL = outputDir.appendingPathComponent(filename, isDirectory: false)
                     renderSwiftUIView(
                         rootView,
-                        width: KnotPanelShellView.panelWidth,
+                        width: KnotPanelSize.defaultCaptureWidth,
                         appearance: nsAppearance,
                         to: fileURL
                     )
@@ -198,6 +201,7 @@ enum KnotDebugGallery {
                         findController: findController,
                         cleanupController: cleanupController,
                         settings: settings,
+                        panelSize: panelSize,
                         textInput: .constant("")
                     )
                     .environment(\.colorScheme, colorScheme)
@@ -207,7 +211,7 @@ enum KnotDebugGallery {
                     let fileURL = outputDir.appendingPathComponent(filename, isDirectory: false)
                     renderSwiftUIView(
                         rootView,
-                        width: KnotPanelShellView.findPanelWidth,
+                        width: KnotPanelSize.defaultFindWidth,
                         appearance: nsAppearance,
                         to: fileURL
                     )
@@ -542,6 +546,47 @@ enum KnotDebugGallery {
             cleanupShowUndoNotice: true
         )
 
+        // KNOT-HOOK: Grilling state with an image and a PDF attached to the second question
+        var grillingAttachments: [AttachmentRef] = []
+        if let png = makeSolidColorPNG(width: 64, height: 64, color: NSColor(knotHex: 0x3B6E8C)),
+           var imgRef = try? sampleStore.importAttachment(data: png, fileExtension: "png") {
+            imgRef.questionID = "r1-q2"
+            grillingAttachments.append(imgRef)
+        }
+        let quoteTempDir = rootDirectory.appendingPathComponent(".gallery-tmp-quote", isDirectory: true)
+        let quoteSourceURL = quoteTempDir.appendingPathComponent("报价单.pdf", isDirectory: false)
+        try? FileManager.default.createDirectory(at: quoteTempDir, withIntermediateDirectories: true)
+        try? Data("%PDF-1.4\n".utf8).write(to: quoteSourceURL)
+        if var pdfRef = try? sampleStore.importAttachment(from: quoteSourceURL) {
+            pdfRef.questionID = "r1-q2"
+            grillingAttachments.append(pdfRef)
+        }
+        try? FileManager.default.removeItem(at: quoteTempDir)
+        let grillingAttachmentsSample = SampleCase(
+            index: 21,
+            slug: "grilling-attachments",
+            state: .grilling(GrillingContext(
+                round: 1,
+                rawInput: "周三 牙医",
+                attachments: grillingAttachments,
+                questions: [
+                    GrillQuestion(id: "r1-q1", prompt: "具体几点去？"),
+                    GrillQuestion(id: "r1-q2", prompt: "去哪家诊所、做什么项目？"),
+                    GrillQuestion(id: "r1-q3", prompt: "需要提前准备什么吗？"),
+                ],
+                answers: ["下午三点", "", ""],
+                lastRequestID: 1
+            )),
+            textInput: "",
+            fixedThinkingElapsed: nil,
+            forcedGrillingFocusIndex: 1,
+            forceShowModelTooltip: false,
+            isPanelPinned: false,
+            toastMessage: nil,
+            toastIsError: false,
+            showOpenSettingsHint: false
+        )
+
         return [
             composingEmpty,
             composingText,
@@ -555,6 +600,7 @@ enum KnotDebugGallery {
             capturePinned,
             cleanupConfirm,
             cleanupUndo,
+            grillingAttachmentsSample,
         ]
     }
 
@@ -824,7 +870,10 @@ enum KnotDebugGallery {
         return (try? loader.loadAllMemories()) ?? []
     }
 
-    private static func makeFindSamples(entries: [StoredMemoryEntry]) -> [FindSampleCase] {
+    private static func makeFindSamples(
+        entries: [StoredMemoryEntry],
+        rootDirectory: URL
+    ) -> [FindSampleCase] {
         let resultsDental = MemorySearch.search(
             MemorySearchQuery(text: "洗牙", limit: KnotFindController.maxSearchResults),
             in: entries
@@ -876,6 +925,27 @@ enum KnotDebugGallery {
                 originalStatus: entry.note.status,
                 input: sampleSupplementInputText,
                 isWorking: true
+            )
+        }
+
+        let supplementAssetStore = MemoryStore(rootDirectory: rootDirectory)
+        var supplementAttachments: [AttachmentRef] = []
+        for color in [NSColor(knotHex: 0xC2452D), NSColor(knotHex: 0x3B6E8C)] {
+            if let png = makeSolidColorPNG(width: 64, height: 64, color: color),
+               let ref = try? supplementAssetStore.importAttachment(data: png, fileExtension: "png") {
+                supplementAttachments.append(ref)
+            }
+        }
+        let sampleSupplementWithAttachments: KnotFindController.SupplementState? = firstRecentEntry.map { entry in
+            KnotFindController.SupplementState(
+                relativePath: entry.relativePath,
+                originalTitle: entry.note.title,
+                originalBody: entry.note.body,
+                originalStatus: entry.note.status,
+                input: sampleSupplementInputText,
+                attachments: supplementAttachments,
+                isWorking: false,
+                rootURL: rootDirectory
             )
         }
 
@@ -987,6 +1057,20 @@ enum KnotDebugGallery {
                 selectedIndex: 0,
                 editState: nil,
                 supplementState: sampleSupplementWorking,
+                pendingDeletePath: nil
+            ),
+            // KNOT-HOOK: Find supplement mode with two attached images
+            FindSampleCase(
+                index: 22,
+                slug: "find-supplement-attachments",
+                query: "",
+                selectedCategory: nil,
+                showsTodosOnly: false,
+                debugTodayString: nil,
+                results: resultsRecent,
+                selectedIndex: 0,
+                editState: nil,
+                supplementState: sampleSupplementWithAttachments,
                 pendingDeletePath: nil
             ),
         ]
@@ -1130,7 +1214,7 @@ enum KnotDebugGallery {
         appearance: NSAppearance,
         to url: URL,
         fixedHeight: CGFloat? = nil,
-        maxHeight: CGFloat = KnotPanelShellView.maxPanelHeight
+        maxHeight: CGFloat = KnotPanelSize.defaultMaxHeight
     ) {
         let hostingView = NSHostingView(rootView: view)
         hostingView.appearance = appearance

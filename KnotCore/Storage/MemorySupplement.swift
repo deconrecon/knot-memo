@@ -12,6 +12,12 @@ public enum MemorySupplement {
         return (main: main, rawRecord: sections.rawRecord)
     }
 
+    /// A supplement as the model and the note see it: the text, then one link per attachment.
+    public static func text(_ supplement: String, attachments: [AttachmentRef]) -> String {
+        let trimmed = normalizeNewlines(supplement).trimmingCharacters(in: .whitespacesAndNewlines)
+        return joinSections([trimmed, attachments.map(AttachmentLinks.markdownLink).joined(separator: "\n")])
+    }
+
     /// Formats one supplement entry for the raw record section:
     /// ```
     /// **补充 · 2026-12-17 10:30**
@@ -46,6 +52,7 @@ public enum MemorySupplement {
         originalBody: String,
         aiMainBody: String,
         supplement: String,
+        attachments: [AttachmentRef] = [],
         date: Date,
         timeZone: TimeZone = .current,
         language: ResolvedLanguage = .zhHans,
@@ -56,10 +63,10 @@ public enum MemorySupplement {
         var mainSection = split(body: aiMainBody).main
 
         // Preserve any local attachment lines (`](../assets/…`, `](./assets/…`, `](assets/…`, `![[…]]`)
-        // from the original main body whose referenced file is missing from the AI result.
+        // from the original main body, and links to the new attachments, whose file is missing from the AI result.
         var knownTargets = localAttachmentTargets(in: mainSection)
         var missingAttachmentLines: [String] = []
-        for line in originalMain.components(separatedBy: "\n") {
+        for line in originalMain.components(separatedBy: "\n") + attachments.map(AttachmentLinks.markdownLink) {
             let lineTargets = localAttachmentTargets(in: line)
             guard !lineTargets.isEmpty else { continue }
             let hasMissing = lineTargets.contains { target in
@@ -83,7 +90,7 @@ public enum MemorySupplement {
         let rawRecordSection = buildRawRecordSection(
             existingRawRecord: existingRawRecord,
             originalMain: originalMain,
-            supplement: supplement,
+            supplement: AttachmentLinks.naming(attachments, after: supplement, language: language),
             date: date,
             timeZone: timeZone,
             language: language,
@@ -98,18 +105,18 @@ public enum MemorySupplement {
     public static func appendVerbatim(
         originalBody: String,
         supplement: String,
+        attachments: [AttachmentRef] = [],
         date: Date,
         timeZone: TimeZone = .current,
         language: ResolvedLanguage = .zhHans
     ) -> String {
         let sections = splitSections(body: originalBody)
-        let trimmedSupplement = normalizeNewlines(supplement).trimmingCharacters(in: .whitespacesAndNewlines)
-        let beforeWithSupplement = joinSections([sections.beforeRaw, trimmedSupplement])
+        let beforeWithSupplement = joinSections([sections.beforeRaw, text(supplement, attachments: attachments)])
 
         let rawRecordSection = buildRawRecordSection(
             existingRawRecord: sections.rawRecord,
             originalMain: joinSections([sections.beforeRaw, sections.afterRaw]),
-            supplement: supplement,
+            supplement: AttachmentLinks.naming(attachments, after: supplement, language: language),
             date: date,
             timeZone: timeZone,
             language: language,

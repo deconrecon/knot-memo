@@ -8,6 +8,7 @@ struct KnotPreviewView: View {
     let context: KnotCore.PreviewContext
     @ObservedObject var controller: KnotFlowController
     @ObservedObject var settings: KnotSettingsStore
+    @ObservedObject var panelSize: KnotPanelSize
 
     @Environment(\.knotTheme) private var theme
     @Environment(\.knotCommitPendingInput) private var commitPendingInput
@@ -173,9 +174,11 @@ struct KnotPreviewView: View {
                 placeholder: settings.t(.bodyPlaceholder),
                 placeholderColor: theme.text2NS,
                 layoutRevision: bodyLayoutRevision,
-                onLayoutInvalidated: { bodyLayoutRevision &+= 1 }
+                onLayoutInvalidated: { bodyLayoutRevision &+= 1 },
+                minHeight: panelSize.height(of: .draft)
             )
             .frame(maxWidth: .infinity)
+            .background(KnotResizableRegion(region: .draft))
             .padding(.top, 2)
             .padding(.bottom, 2)
             .overlay(alignment: .bottom) {
@@ -186,18 +189,12 @@ struct KnotPreviewView: View {
                 }
             }
 
-            if !context.attachments.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(theme.text2)
-                    Text(context.attachments.map(\.originalFilename).joined(separator: ", "))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(theme.text2)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
+            KnotAttachmentStrip(
+                attachments: context.attachments,
+                rootURL: settings.rootDirectoryURL,
+                removeHelp: settings.t(.removeAttachmentHelp),
+                onRemove: { controller.send(.removeAttachment($0)) }
+            )
 
             // Live target relative path
             let displayPath = cachedPlannedPath ?? controller.plannedRelativePath(for: context.draft)

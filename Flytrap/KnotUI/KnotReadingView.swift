@@ -110,6 +110,21 @@ final class KnotBlockDecoration: NSObject {
     }
 }
 
+/// Where a table cell sits, for copying it as Markdown.
+final class KnotTableCell: NSObject {
+    let table: Int
+    /// 0 is the header.
+    let row: Int
+    /// What the delimiter row says for the cell's column.
+    let delimiter: String
+
+    init(table: Int, row: Int, delimiter: String) {
+        self.table = table
+        self.row = row
+        self.delimiter = delimiter
+    }
+}
+
 extension NSAttributedString.Key {
     static let knotAction = NSAttributedString.Key("knot.action")
     static let knotCopyText = NSAttributedString.Key("knot.copyText")
@@ -117,6 +132,96 @@ extension NSAttributedString.Key {
     static let knotMarker = NSAttributedString.Key("knot.marker")
     static let knotLine = NSAttributedString.Key("knot.line")
     static let knotBlock = NSAttributedString.Key("knot.block")
+    static let knotTableCell = NSAttributedString.Key("knot.tableCell")
+}
+
+// MARK: - Tables
+
+/// A table on the page. Its columns are as wide as their longest line; when that is too much they
+/// share the room, each keeping a minimum.
+final class KnotReadingTable {
+    static let columnGap: CGFloat = 16
+
+    private(set) var width: CGFloat = 0
+    private let grid = NSTextTable()
+    private var cells: [NSTextTableBlock] = []
+    private var natural: [CGFloat]
+    private var minimum: [CGFloat]
+
+    init(columns: Int) {
+        natural = Array(repeating: 0, count: columns)
+        minimum = natural
+        grid.numberOfColumns = columns
+        grid.layoutAlgorithm = .fixedLayoutAlgorithm
+    }
+
+    func addCell(_ text: NSAttributedString, row: Int, column: Int) -> NSTextTableBlock {
+        let width = Self.width(of: text)
+        natural[column] = max(natural[column], width)
+        minimum[column] = max(minimum[column], min(width, max(min(Self.widthOfLongestWord(in: text), 160), 66)))
+        let cell = NSTextTableBlock(table: grid, startingRow: row, rowSpan: 1, startingColumn: column, columnSpan: 1)
+        cells.append(cell)
+        return cell
+    }
+
+    /// Sizes the columns for `room`; a table that cannot get that narrow stays wider.
+    func fit(_ room: CGFloat) {
+        let gaps = Self.columnGap * CGFloat(natural.count - 1)
+        let least = minimum.reduce(0, +)
+        let slack = natural.reduce(0, +) - least
+        let share = slack > 0 ? min(max((room - gaps - least) / slack, 0), 1) : 0
+        let widths = zip(natural, minimum).map { floor($1 + ($0 - $1) * share) }
+        width = widths.reduce(0, +) + gaps
+        for cell in cells {
+            cell.setContentWidth(widths[cell.startingColumn], type: .absoluteValueType)
+        }
+    }
+
+    private static func width(of text: NSAttributedString) -> CGFloat {
+        ceil(text.size().width) + 1
+    }
+
+    /// Lines break at spaces and between CJK characters; anything longer would split a word.
+    private static func widthOfLongestWord(in text: NSAttributedString) -> CGFloat {
+        let words = wordRegex.matches(in: text.string, range: NSRange(location: 0, length: text.length)).map(\.range)
+        guard let longest = words.max(by: { $0.length < $1.length }) else { return 0 }
+        return width(of: text.attributedSubstring(from: longest))
+    }
+
+    private static let wordRegex = try! NSRegularExpression(pattern: #"[^\s\x{2E80}-\x{10FFFF}]+"#)
+}
+
+/// Lets a wide table reach past the visible width while everything else still wraps at it.
+final class KnotReadingTextContainer: NSTextContainer {
+    var proseWidth: CGFloat = 0 {
+        didSet {
+            if proseWidth != oldValue {
+                layoutManager?.textContainerChangedGeometry(self)
+            }
+        }
+    }
+
+    override var isSimpleRectangularTextContainer: Bool { size.width <= proseWidth }
+
+    override func lineFragmentRect(
+        forProposedRect proposedRect: NSRect,
+        at characterIndex: Int,
+        writingDirection: NSWritingDirection,
+        remaining remainingRect: UnsafeMutablePointer<NSRect>?
+    ) -> NSRect {
+        var rect = super.lineFragmentRect(
+            forProposedRect: proposedRect,
+            at: characterIndex,
+            writingDirection: writingDirection,
+            remaining: remainingRect
+        )
+        guard let storage = layoutManager?.textStorage, characterIndex < storage.length else { return rect }
+        let style = storage.attribute(.paragraphStyle, at: characterIndex, effectiveRange: nil) as? NSParagraphStyle
+        if style?.textBlocks.isEmpty ?? true {
+            rect.size.width = min(rect.width, max(0, proseWidth - rect.minX))
+        }
+        return rect
+    }
 }
 
 // MARK: - Attachments
@@ -171,12 +276,13 @@ final class KnotDrawnCell: NSTextAttachmentCell {
 struct KnotReadingTextBuilder {
     private let theme: KnotTheme
     private let text = NSMutableAttributedString()
+    private var tables: [KnotReadingTable] = []
 
     private init(theme: KnotTheme) {
         self.theme = theme
     }
 
-    static func build(_ content: KnotReadingContent, theme: KnotTheme) -> NSAttributedString {
+    static func build(_ content: KnotReadingContent, theme: KnotTheme) -> (text: NSAttributedString, tables: [KnotReadingTable]) {
         var builder = KnotReadingTextBuilder(theme: theme)
         switch content.page {
         case .memory(let memory):
@@ -184,7 +290,7 @@ struct KnotReadingTextBuilder {
         case .diff(let diff):
             builder.appendDiff(diff)
         }
-        return builder.text
+        return (builder.text, builder.tables)
     }
 
     // MARK: Paragraphs
@@ -244,13 +350,17 @@ struct KnotReadingTextBuilder {
         gap: CGFloat,
         indent: Indent = Indent(),
         separator: String = "\n",
-        decoration: KnotBlockDecoration? = nil
+        decoration: KnotBlockDecoration? = nil,
+        cell: NSTextTableBlock? = nil,
+        alignment: NSTextAlignment = .left
     ) {
         let style = NSMutableParagraphStyle()
         style.paragraphSpacingBefore = gap
         style.firstLineHeadIndent = indent.first
         style.headIndent = indent.rest
         style.tailIndent = -indent.tail
+        style.alignment = alignment
+        style.textBlocks = cell.map { [$0] } ?? []
         if let tab = indent.tab {
             style.tabStops = [NSTextTab(textAlignment: .left, location: tab)]
         } else if indent.first > 0 {
@@ -258,14 +368,7 @@ struct KnotReadingTextBuilder {
             style.tabStops = (1...12).map { NSTextTab(textAlignment: .left, location: indent.first + CGFloat($0) * 28) }
         }
 
-        if text.length > 0 {
-            var attributes = text.attributes(at: text.length - 1, effectiveRange: nil)
-            for key: NSAttributedString.Key in [.attachment, .knotAction, .knotMarker, .cursor, .backgroundColor] {
-                attributes[key] = nil
-            }
-            attributes[.knotCopyText] = KnotCopyText(separator)
-            text.append(NSAttributedString(string: "\n", attributes: attributes))
-        }
+        endParagraph(separator: separator)
 
         let start = text.length
         text.append(paragraph)
@@ -274,6 +377,16 @@ struct KnotReadingTextBuilder {
         if let decoration {
             text.addAttribute(.knotBlock, value: decoration, range: range)
         }
+    }
+
+    private func endParagraph(separator: String) {
+        guard text.length > 0 else { return }
+        var attributes = text.attributes(at: text.length - 1, effectiveRange: nil)
+        for key: NSAttributedString.Key in [.attachment, .knotAction, .knotMarker, .cursor, .backgroundColor] {
+            attributes[key] = nil
+        }
+        attributes[.knotCopyText] = KnotCopyText(separator)
+        text.append(NSAttributedString(string: "\n", attributes: attributes))
     }
 
     private func plain(_ string: String, font: NSFont, color: NSColor) -> NSMutableAttributedString {
@@ -401,6 +514,11 @@ struct KnotReadingTextBuilder {
             // An empty body still takes its 16pt above the entry's own 20pt.
             append(entry, line: Self.line(font, below: 4), gap: isFirst ? 36 : 20)
         }
+
+        // A table cell counts as one only with its line break.
+        if text.length > 0, text.attribute(.knotTableCell, at: text.length - 1, effectiveRange: nil) != nil {
+            endParagraph(separator: "")
+        }
     }
 
     private mutating func appendBlock(
@@ -473,7 +591,55 @@ struct KnotReadingTextBuilder {
                 separator: separator,
                 decoration: KnotBlockDecoration(.fill(theme.chipBgNS, radius: theme.innerRadius, padding: 8))
             )
+
+        case .table(let id, let table):
+            appendTable(table, id: id, gap: gap, separator: separator)
         }
+    }
+
+    /// Adds one paragraph per cell.
+    private mutating func appendTable(_ table: KnotMarkdownBlocks.Table, id: Int, gap: CGFloat, separator: String) {
+        let page = KnotReadingTable(columns: table.header.count)
+        for (row, cells) in ([table.header] + table.rows).enumerated() {
+            let isHeader = row == 0
+            let weight: NSFont.Weight = isHeader ? .semibold : .regular
+            let font = NSFont.systemFont(ofSize: 13, weight: weight)
+            for (column, source) in cells.enumerated() {
+                let lines = source.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+                var cell = inline(KnotMarkdownBlocks.inlineMarkdown(lines), size: 13, weight: weight, color: theme.textNS)
+                if cell.length == 0 {
+                    // Even an empty cell needs a character to carry its paragraph style.
+                    cell = plain("\u{200B}", font: font, color: theme.textNS).copying("")
+                }
+                let alignment = table.alignments[column]
+                cell.addAttribute(
+                    .knotTableCell,
+                    value: KnotTableCell(table: id, row: row, delimiter: alignment.rawValue),
+                    range: NSRange(location: 0, length: cell.length)
+                )
+
+                let block = page.addCell(cell, row: row, column: column)
+                block.setWidth(6, type: .absoluteValueType, for: .padding, edge: .minY)
+                block.setWidth(6, type: .absoluteValueType, for: .padding, edge: .maxY)
+                if column < cells.count - 1 {
+                    block.setWidth(KnotReadingTable.columnGap, type: .absoluteValueType, for: .padding, edge: .maxX)
+                }
+                block.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
+                block.setBorderColor(isHeader ? Self.faded(theme.text2NS, 0.5) : theme.lineNS, for: .maxY)
+                if isHeader {
+                    block.setWidth(gap, type: .absoluteValueType, for: .margin, edge: .minY)
+                }
+                append(
+                    cell,
+                    line: Self.line(font, spacing: 4),
+                    gap: 0,
+                    separator: isHeader && column == 0 ? separator : "\n",
+                    cell: block,
+                    alignment: alignment == .center ? .center : alignment == .right ? .right : .left
+                )
+            }
+        }
+        tables.append(page)
     }
 
     private static func indentation(_ level: Int) -> String {
@@ -777,7 +943,7 @@ final class KnotReadingLayoutManager: NSLayoutManager {
     }
 
     private func drawDecorations(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        guard let textStorage, let container = textContainers.first else { return }
+        guard let textStorage, let container = textContainers.first as? KnotReadingTextContainer else { return }
         let visible = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
         textStorage.enumerateAttribute(.knotBlock, in: visible) { value, range, _ in
             guard let decoration = value as? KnotBlockDecoration else { return }
@@ -795,7 +961,7 @@ final class KnotReadingLayoutManager: NSLayoutManager {
 
             switch decoration.kind {
             case .fill(let color, let radius, let padding):
-                let rect = NSRect(x: origin.x, y: origin.y + top - padding, width: container.size.width, height: bottom - top + padding)
+                let rect = NSRect(x: origin.x, y: origin.y + top - padding, width: container.proseWidth, height: bottom - top + padding)
                 color.setFill()
                 if radius > 0 {
                     KnotReadingTextBuilder.roundedPath(rect, radius: radius).fill()
@@ -829,6 +995,7 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
 
     private var content: KnotReadingContent?
     private var theme: KnotTheme?
+    private(set) var tables: [KnotReadingTable] = []
     private var defersSelectionChange = false
     /// A new page shown before the view had a width; its first real layout starts at the top.
     fileprivate var needsScrollToTop = false
@@ -838,8 +1005,7 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
     static func make() -> KnotReadingTextView {
         let storage = NSTextStorage()
         let layout = KnotReadingLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
-        container.widthTracksTextView = true
+        let container = KnotReadingTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
@@ -857,7 +1023,6 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
         view.isContinuousSpellCheckingEnabled = false
         view.isGrammarCheckingEnabled = false
         view.isVerticallyResizable = true
-        view.autoresizingMask = [.width]
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         NotificationCenter.default.addObserver(
             view,
@@ -887,23 +1052,53 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
         textContainerInset = content.isDiff ? NSSize(width: 14, height: 10) : NSSize(width: 24, height: 20)
         let origin = enclosingScrollView?.contentView.bounds.origin ?? .zero
         setSelectedRange(NSRange(location: 0, length: 0))
-        textStorage?.setAttributedString(KnotReadingTextBuilder.build(content, theme: theme))
-        sizeToFit()
+        let built = KnotReadingTextBuilder.build(content, theme: theme)
+        tables = built.tables
+        textStorage?.setAttributedString(built.text)
+        let visibleWidth = enclosingScrollView?.contentSize.width ?? 0
+        layOut(forVisibleWidth: visibleWidth)
         if !isSamePage {
-            needsScrollToTop = bounds.width <= 0
+            needsScrollToTop = visibleWidth <= 0
         }
-        scroll(toY: isSamePage ? origin.y : 0)
+        scroll(to: isSamePage ? origin : .zero)
         window?.invalidateCursorRects(for: self)
     }
 
-    fileprivate func scroll(toY y: CGFloat) {
+    /// The view is as wide as the visible part, or wider for a table that does not fit in it.
+    fileprivate func layOut(forVisibleWidth visibleWidth: CGFloat) {
+        guard visibleWidth > 0, let layoutManager,
+              let container = textContainer as? KnotReadingTextContainer else { return }
+        let insets = textContainerInset.width * 2
+        let proseWidth = visibleWidth - insets
+        // Before the container, whose new width makes the text lay out again.
+        tables.forEach { $0.fit(proseWidth) }
+        let width = max(proseWidth, tables.map(\.width).max() ?? 0)
+        container.proseWidth = proseWidth
+        container.size.width = width
+        // Scrolled down, the view would lay out the same text itself, several times slower.
+        layoutManager.ensureLayout(for: container)
+        setFrameSize(NSSize(width: width + insets, height: frame.height))
+        sizeToFit()
+    }
+
+    fileprivate func scroll(to point: NSPoint) {
         guard let scrollView = enclosingScrollView, let layoutManager, let textContainer else { return }
-        if y > 0 {
+        if point != .zero {
             layoutManager.ensureLayout(for: textContainer)
         }
         let clip = scrollView.contentView
-        clip.scroll(to: NSPoint(x: 0, y: max(0, min(y, frame.height - clip.bounds.height))))
+        clip.scroll(to: NSPoint(
+            x: max(0, min(point.x, frame.width - clip.bounds.width)),
+            y: max(0, min(point.y, frame.height - clip.bounds.height))
+        ))
         scrollView.reflectScrolledClipView(clip)
+    }
+
+    /// Left alone, NSTextView then scrolls its first visible line to the very top.
+    override func viewDidEndLiveResize() {
+        let origin = enclosingScrollView?.contentView.bounds.origin ?? .zero
+        super.viewDidEndLiveResize()
+        scroll(to: origin)
     }
 
     // MARK: Line metrics
@@ -1095,16 +1290,42 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
             start = marker.location
         }
 
+        func tableCell(at index: Int) -> KnotTableCell? {
+            storage.attribute(.knotTableCell, at: index, effectiveRange: nil) as? KnotTableCell
+        }
+        // Text inside one cell copies as it is, anything more as table rows.
+        let isInOneCell = tableCell(at: start) != nil && tableCell(at: start) === tableCell(at: end - 1)
+
         var result = ""
         var hasOutput = false
         var separator: String? = nil
         var paragraph = ""
         var isReplaced = false // some of this paragraph was swapped for other text
         var droppedOnly = false
+        var lastCell: KnotTableCell? = nil
+        var delimiters: [String] = [] // for the header cells copied so far
 
-        func finishParagraph() {
-            // A paragraph that copies as nothing (thumbnails, ⋯, the supplement entry) leaves no line.
-            if paragraph.isEmpty && isReplaced {
+        func finishParagraph(in cell: KnotTableCell?) {
+            if let cell, isReplaced || !paragraph.isEmpty {
+                paragraph = paragraph
+                    .replacingOccurrences(of: "|", with: "\\|")
+                    .replacingOccurrences(of: "\n", with: "<br>") + " |"
+                let isSameTable = lastCell?.table == cell.table
+                if isSameTable, lastCell?.row == cell.row {
+                    separator = " "
+                } else {
+                    paragraph = "| " + paragraph
+                    if isSameTable {
+                        separator = lastCell?.row == 0 ? "\n| \(delimiters.joined(separator: " | ")) |\n" : "\n"
+                    }
+                    delimiters = []
+                }
+                delimiters.append(cell.delimiter)
+                lastCell = cell
+            }
+            // A paragraph that copies as nothing (thumbnails, ⋯, the supplement entry) leaves no line,
+            // nor does a cell of which only the end is selected.
+            if paragraph.isEmpty && (isReplaced || cell != nil) {
                 droppedOnly = !hasOutput
             } else {
                 if let separator, !droppedOnly {
@@ -1125,7 +1346,7 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
             let replacement = storage.attribute(.knotCopyText, at: index, longestEffectiveRange: &run, in: full) as? KnotCopyText
             let runEnd = min(NSMaxRange(run), end)
             if string.character(at: index) == 10 {
-                finishParagraph()
+                finishParagraph(in: isInOneCell ? nil : tableCell(at: index))
                 let next = replacement?.text ?? "\n"
                 separator = (separator?.count ?? 0) > next.count ? separator : next
                 index += 1
@@ -1142,7 +1363,8 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
                 index = stop
             }
         }
-        finishParagraph()
+        let endsInCell = !isInOneCell && string.character(at: end - 1) != 10
+        finishParagraph(in: endsInCell ? tableCell(at: end - 1) : nil)
         return result
     }
 
@@ -1236,11 +1458,14 @@ final class KnotReadingTextView: NSTextView, NSLayoutManagerDelegate {
 /// selects too instead of dragging the panel.
 final class KnotReadingScrollView: NSScrollView {
     let textView = KnotReadingTextView.make()
+    private var laidOutSize = NSSize.zero
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         drawsBackground = false
         hasVerticalScroller = true
+        hasHorizontalScroller = true
+        horizontalScrollElasticity = .none
         autohidesScrollers = true
         textView.frame = bounds
         documentView = textView
@@ -1252,17 +1477,17 @@ final class KnotReadingScrollView: NSScrollView {
     }
 
     override func tile() {
+        let origin = textView.needsScrollToTop ? .zero : contentView.bounds.origin
         super.tile()
-        let height = contentSize.height
-        if textView.minSize.height != height {
-            textView.minSize = NSSize(width: 0, height: height)
-            textView.sizeToFit()
-        }
-        if textView.needsScrollToTop, contentSize.width > 0 {
-            textView.needsScrollToTop = false
-            textView.sizeToFit()
-            textView.scroll(toY: 0)
-        }
+        guard contentSize != laidOutSize else { return }
+        laidOutSize = contentSize
+        guard contentSize.width > 0 else { return }
+        textView.needsScrollToTop = false
+        textView.minSize = NSSize(width: 0, height: contentSize.height)
+        textView.layOut(forVisibleWidth: contentSize.width)
+        // A scroll view that changes size can leave its text view shifted.
+        textView.setFrameOrigin(.zero)
+        textView.scroll(to: origin)
     }
 }
 

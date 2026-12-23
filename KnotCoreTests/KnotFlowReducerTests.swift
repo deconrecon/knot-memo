@@ -620,4 +620,179 @@ struct KnotFlowReducerTests {
         let plain = KnotLLMRequest(requestID: 1, round: 1, rawInput: "只有文字")
         #expect(!PromptBuilder.buildUserPrompt(context: plain.makePromptContext(taxonomy: policy.taxonomy)).contains("<attachments>"))
     }
+
+    @Test("Grilling attachments count as answers, work with skip/saveRaw, and emit delete on removal")
+    func grillingAttachmentsFlow() {
+        let policy = makePolicy(maxGrillRounds: 2)
+        var state = KnotFlowState.composing(ComposingContext(rawInput: "周三牙医"))
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .submitToAI, policy: policy)
+        guard case .thinking(let t1) = state else {
+            Issue.record("Expected thinking state")
+            return
+        }
+        (state, _) = KnotFlowReducer.reduce(
+            state: state,
+            event: .llmSucceeded(requestID: t1.requestID, action: .ask(questions: ["几点？", "哪家诊所？"])),
+            policy: policy
+        )
+
+        let img = AttachmentRef(relativePath: "assets/2026-12/map.png", originalFilename: "map.png", questionID: "r1-q2")
+        let doc = AttachmentRef(relativePath: "assets/2026-12/quote.pdf", originalFilename: "quote.pdf", questionID: "r1-q2")
+        var effects: [KnotEffect] = []
+
+        // Adding the same attachment twice does not duplicate it.
+        (state, effects) = KnotFlowReducer.reduce(state: state, event: .addAttachment(img), policy: policy)
+        #expect(effects == [.persist])
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .addAttachment(img), policy: policy)
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .addAttachment(doc), policy: policy)
+        #expect(state.currentAttachments == [img, doc])
+
+        // Image-only answer on Q2 counts as answered, so forceDraft stays false on round 1 -> 2.
+        let (submitted, submitEffects) = KnotFlowReducer.reduce(state: state, event: .submitAnswers, policy: policy)
+        guard case .thinking(let t2) = submitted else {
+            Issue.record("Expected thinking state after submitAnswers")
+            return
+        }
+        #expect(t2.forceDraft == false)
+        #expect(t2.qaHistory == [QATurn(question: "哪家诊所？", answer: "（附件：map.png、quote.pdf）")])
+        #expect(submitEffects.contains(.callLLM(KnotLLMRequest(
+            requestID: t2.requestID,
+            round: 2,
+            rawInput: "周三牙医",
+            attachmentNames: ["map.png", "quote.pdf"],
+            qaHistory: t2.qaHistory,
+            forceDraft: false
+        ))))
+
+        // Skip grilling also carries the question's attachment answer.
+        let (skipped, _) = KnotFlowReducer.reduce(state: state, event: .skipGrilling, policy: policy)
+        if case .thinking(let tSkip) = skipped {
+            #expect(tSkip.forceDraft == true)
+            #expect(tSkip.qaHistory == [QATurn(question: "哪家诊所？", answer: "（附件：map.png、quote.pdf）")])
+        } else {
+            Issue.record("Expected thinking state after skipGrilling")
+        }
+
+        // Save raw also carries the question's attachment answer and attachments list.
+        let (savedRaw, _) = KnotFlowReducer.reduce(state: state, event: .saveRaw, policy: policy)
+        if case .saving(let saving) = savedRaw {
+            #expect(saving.draft.qaHistory == [QATurn(question: "哪家诊所？", answer: "（附件：map.png、quote.pdf）")])
+            #expect(saving.draft.attachments == [img, doc])
+        } else {
+            Issue.record("Expected saving state after saveRaw")
+        }
+
+        // Removing an attachment removes it from answers and emits .deleteAttachments.
+        (state, effects) = KnotFlowReducer.reduce(state: state, event: .removeAttachment(doc), policy: policy)
+        #expect(effects.contains(.deleteAttachments([doc])))
+        (state, effects) = KnotFlowReducer.reduce(state: state, event: .removeAttachment(img), policy: policy)
+        #expect(effects.contains(.deleteAttachments([img])))
+        let (submittedAfterRemove, _) = KnotFlowReducer.reduce(state: state, event: .submitAnswers, policy: policy)
+        if case .thinking(let tEmpty) = submittedAfterRemove {
+            #expect(tEmpty.qaHistory.isEmpty)
+            #expect(tEmpty.forceDraft == true)
+        } else {
+            Issue.record("Expected thinking state after removing attachments")
+        }
+    }
+
+    @Test("Returning from grilling to input and resubmitting clears questionID so attachments stay unbound")
+    func backToInputAndResubmitClearsQuestionID() {
+        let policy = makePolicy(maxGrillRounds: 2)
+        var state = KnotFlowState.composing(ComposingContext(rawInput: "周三牙医"))
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .submitToAI, policy: policy)
+        guard case .thinking(let t1) = state else { return }
+        (state, _) = KnotFlowReducer.reduce(
+            state: state,
+            event: .llmSucceeded(requestID: t1.requestID, action: .ask(questions: ["旧问题？"])),
+            policy: policy
+        )
+        let img = AttachmentRef(relativePath: "assets/2026-12/pic.png", originalFilename: "pic.png", questionID: "r1-q1")
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .addAttachment(img), policy: policy)
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .backToInput, policy: policy)
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .submitToAI, policy: policy)
+
+        guard case .thinking(let t2) = state else {
+            Issue.record("Expected thinking state after resubmit")
+            return
+        }
+        #expect(t2.attachments.count == 1)
+        #expect(t2.attachments.first?.relativePath == img.relativePath)
+        #expect(t2.attachments.first?.questionID == nil)
+
+        // New r1-q1 must not pick up the old attachment as its answer.
+        (state, _) = KnotFlowReducer.reduce(
+            state: state,
+            event: .llmSucceeded(requestID: t2.requestID, action: .ask(questions: ["新问题？"])),
+            policy: policy
+        )
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .submitAnswers, policy: policy)
+        if case .thinking(let t3) = state {
+            #expect(t3.qaHistory.isEmpty)
+            #expect(t3.attachments.count == 1)
+        } else {
+            Issue.record("Expected thinking state")
+        }
+    }
+
+    @Test("Preview add/remove keeps context and draft in sync, and stale updateDraft cannot overwrite attachments")
+    func previewAttachmentsAndStaleDraftGuard() {
+        let policy = makePolicy()
+        let existing = AttachmentRef(relativePath: "assets/2026-12/old.png", originalFilename: "old.png")
+        let added = AttachmentRef(relativePath: "assets/2026-12/new.pdf", originalFilename: "new.pdf")
+        let initialDraft = MemoryDraft(
+            title: "标题",
+            category: "工作",
+            body: "正文",
+            rawInput: "原话",
+            attachments: [existing]
+        )
+        var state = KnotFlowState.preview(PreviewContext(
+            draft: initialDraft,
+            isFallback: false,
+            rawInput: "原话",
+            attachments: [existing],
+            lastRequestID: 1
+        ))
+
+        var effects: [KnotEffect] = []
+        (state, effects) = KnotFlowReducer.reduce(state: state, event: .addAttachment(added), policy: policy)
+        #expect(effects == [.persist])
+        if case .preview(let ctx) = state {
+            #expect(ctx.attachments == [existing, added])
+            #expect(ctx.draft.attachments == [existing, added])
+        } else {
+            Issue.record("Expected preview state")
+        }
+
+        // A stale draft captured before the attachment was added must not overwrite ctx.attachments.
+        var staleDraft = initialDraft
+        staleDraft.title = "改后的标题"
+        (state, _) = KnotFlowReducer.reduce(state: state, event: .updateDraft(staleDraft), policy: policy)
+        if case .preview(let ctx) = state {
+            #expect(ctx.draft.title == "改后的标题")
+            #expect(ctx.attachments == [existing, added])
+            #expect(ctx.draft.attachments == [existing, added])
+        } else {
+            Issue.record("Expected preview state")
+        }
+
+        (state, effects) = KnotFlowReducer.reduce(state: state, event: .removeAttachment(existing), policy: policy)
+        #expect(effects.contains(.deleteAttachments([existing])))
+        if case .preview(let ctx) = state {
+            #expect(ctx.attachments == [added])
+            #expect(ctx.draft.attachments == [added])
+        } else {
+            Issue.record("Expected preview state")
+        }
+    }
+
+    @Test("Legacy AttachmentRef JSON without questionID decodes cleanly with nil questionID")
+    func legacyAttachmentJSONWithoutQuestionID() throws {
+        let json = #"{"relativePath":"assets/2026-12/old.png","originalFilename":"old.png"}"#
+        let decoded = try JSONDecoder().decode(AttachmentRef.self, from: Data(json.utf8))
+        #expect(decoded.relativePath == "assets/2026-12/old.png")
+        #expect(decoded.originalFilename == "old.png")
+        #expect(decoded.questionID == nil)
+    }
 }

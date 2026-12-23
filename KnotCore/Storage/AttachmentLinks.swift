@@ -104,6 +104,19 @@ public enum AttachmentLinks {
         raw.removingPercentEncoding ?? raw.replacingOccurrences(of: "%20", with: " ")
     }
 
+    /// `![name](../assets/…)` for images, `[name](../assets/…)` for other files.
+    public static func markdownLink(to ref: AttachmentRef) -> String {
+        "\(ref.isImage ? "!" : "")[\(escapeLinkText(ref.originalFilename))](../\(encodePath(ref.relativePath)))"
+    }
+
+    /// `text` followed by the names of its attachments in brackets, for places that only record what was said.
+    public static func naming(_ attachments: [AttachmentRef], after text: String, language: ResolvedLanguage) -> String {
+        guard !attachments.isEmpty else { return text }
+        let names = attachments.map(\.originalFilename).joined(separator: language == .zhHans ? "、" : ", ")
+        return (text.trimmingCharacters(in: .whitespacesAndNewlines) + L10n.noteAttachedFiles.formatted(language, names))
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     /// Decoded `assets/…` paths linked from `markdown`, in order, without duplicates.
     public static func referencedPaths(in markdown: String) -> [String] {
         let range = NSRange(markdown.startIndex..<markdown.endIndex, in: markdown)

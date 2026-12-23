@@ -120,6 +120,15 @@ final class AppState: ObservableObject {
         captureMode == .agent && KnotSettingsStore.shared.config.enableLegacyAgentMode
     }
 
+    // KNOT-HOOK: current Capture or Find step that can accept dropped or pasted attachments
+    var attachmentTarget: (any KnotAttachmentTarget)? {
+        guard !isLegacyAgentModeActive else { return nil }
+        let target: any KnotAttachmentTarget = knotFindController.isActive
+            ? knotFindController
+            : knotController
+        return target.canAcceptAttachments ? target : nil
+    }
+
     /// Call whenever the user does something — resets the idle countdown
     func resetIdle(showHint: Bool = false) {
         if isIdle { isIdle = false }

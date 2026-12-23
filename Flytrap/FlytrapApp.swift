@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hasAppliedInitialSettingsHeight: Bool = false // KNOT-HOOK
     private var lastSettingsContentHeight: CGFloat = 0 // KNOT-HOOK: latest SwiftUI settings height
     let appState = AppState()
+    let panelSize = KnotPanelSize(defaults: .standard) // KNOT-HOOK
     private let knotSettings = KnotSettingsStore.shared // KNOT-HOOK
     private var appearanceObserver: AnyCancellable? // KNOT-HOOK
     private var themeObserver: AnyCancellable? // KNOT-HOOK
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastObservedFlowState: KnotFlowState? // KNOT-HOOK
     private var isPanelShownForStatusIcon: Bool = false // KNOT-HOOK
     private var panelVisibilityGeneration: Int = 0 // KNOT-HOOK
+    private var isPanelLiveResizing: Bool = false // KNOT-HOOK
     private var lastContentSize: CGSize = .zero // KNOT-HOOK: latest SwiftUI content size (width & height)
     private let hotkeyManager = HotkeyManager()
     private let transcriptionService = MacOSDictationService()
@@ -88,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 findController: appState.knotFindController,
                 cleanupController: appState.knotCleanupController,
                 settings: knotSettings,
+                panelSize: panelSize, // KNOT-HOOK
                 onToggleDictation: { [weak self] in
                     self?.toggleDictation()
                 },
@@ -192,7 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.updateStatusItemIcon(findEditState: .some(newEditState))
             }
         panel.minSize = NSSize(width: 440, height: 76) // KNOT-HOOK
-        panel.maxSize = NSSize(width: 680, height: 760) // KNOT-HOOK
+        panel.maxSize = NSSize(width: 10_000, height: 10_000) // KNOT-HOOK
+        panel.delegate = self // KNOT-HOOK
         panel.contentViewController = hostingController
         panel.setFrameAutosaveName("KnotPanel")
 
@@ -429,7 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return event
                 }
 
-                // KNOT-HOOK: Find supplement mode key bindings (Cmd+Return AI merge, Cmd+Shift+Return direct append, standard text editing)
+                // KNOT-HOOK: Find supplement mode key bindings (Cmd+Return AI merge, Cmd+Shift+Return direct append, Cmd+V attachments, standard text editing)
                 if self.appState.knotFindController.isSupplementing {
                     if isReturnKey, !hasIME {
                         if mods == .command {
@@ -440,6 +444,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             self.appState.knotFindController.appendSupplementVerbatim()
                             return nil
                         }
+                    }
+                    if mods == .command, chars == "v", self.tryPasteAttachments() {
+                        return nil
                     }
                     if self.handleStandardTextEditShortcut(
                         chars: chars,
@@ -531,7 +538,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                        !event.isARepeat,
                        case .grilling(let ctx) = self.appState.knotController.state,
                        self.appState.knotController.grillingFocusedIndex == 0,
-                       ctx.answers.allSatisfy(\.isEmpty) {
+                       ctx.answers.allSatisfy(\.isEmpty),
+                       !ctx.attachments.contains(where: { file in ctx.questions.contains { $0.id == file.questionID } }) {
                         self.appState.knotController.send(.backToInput)
                         return nil
                     }
@@ -590,6 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
 
+            if mods == .command, chars == "v", self.tryPasteAttachments() {
+                return nil
+            }
+
             let isLegacyAgentActive = self.knotSettings.config.enableLegacyAgentMode
                 && self.appState.captureMode == .agent
             let isCaptureComposing: Bool
@@ -603,19 +615,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // KNOT-HOOK: prefer panel.firstResponder (NSTextView / field editor); only fall back to searching the view tree in Capture composing
             let targetTextView: NSTextView? = (self.panel.firstResponder as? NSTextView)
                 ?? (isCaptureComposing ? self.panel.contentView.flatMap { self.findTextView(in: $0) } : nil)
-            let customPaste: ((NSTextView) -> Void)?
-            if mods == .command, !isLegacyAgentActive, case .composing = self.appState.knotController.state {
-                customPaste = { [weak self] textView in
-                    self?.handleComposingPaste(into: textView)
-                }
-            } else {
-                customPaste = nil
-            }
             if self.handleStandardTextEditShortcut(
                 chars: chars,
                 mods: mods,
-                targetTextView: targetTextView,
-                customPaste: customPaste
+                targetTextView: targetTextView
             ) {
                 return nil
             }
@@ -628,8 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         chars: String?,
         mods: NSEvent.ModifierFlags,
         targetTextView: NSTextView?,
-        allowCopy: Bool = true,
-        customPaste: ((NSTextView) -> Void)? = nil
+        allowCopy: Bool = true
     ) -> Bool {
         guard let chars else { return false }
 
@@ -652,11 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             textView.copy(nil)
             return true
         case "v":
-            if let customPaste {
-                customPaste(textView)
-            } else {
-                textView.paste(nil)
-            }
+            textView.paste(nil)
             return true
         case "x":
             textView.cut(nil)
@@ -664,6 +662,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         default:
             return false
         }
+    }
+
+    // KNOT-HOOK: route pasted files/images to the current Capture or Find attachment target
+    private func tryPasteAttachments() -> Bool {
+        guard let target = appState.attachmentTarget else { return false }
+        let sources = KnotAttachmentSource.read(from: .general)
+        guard !sources.isEmpty else { return false }
+        target.importAttachments(sources)
+        return true
     }
 
     // KNOT-HOOK: prompt before quitting with unsaved Find edits or supplement input; returns true to quit anyway
@@ -678,6 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
+            appState.knotFindController.discardUnsavedAttachments()
             return true
         }
         if !isPanelShownForStatusIcon {
@@ -787,11 +795,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // KNOT-HOOK: current panel width (440 Capture / 680 Find) and entry guard for Find mode
+    // KNOT-HOOK: current panel width and entry guard for Find mode
     private var currentPanelWidth: CGFloat {
-        appState.knotFindController.isActive
-            ? KnotPanelShellView.findPanelWidth
-            : KnotPanelShellView.panelWidth
+        panelSize.width(isFind: appState.knotFindController.isActive)
+    }
+
+    private func syncPanelScreenSize() {
+        if let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first {
+            panelSize.screen = screen.visibleFrame.size
+        }
     }
 
     private var canEnterFindMode: Bool {
@@ -859,16 +871,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.invalidateShadow()
     }
 
+    // KNOT-HOOK: live edge drag drives KnotPanelSize so content and panel stay in lockstep
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
+        isPanelLiveResizing = true
+        syncPanelScreenSize()
+        let marker = panel.contentView.flatMap { KnotResizableRegion.find(in: $0) }
+        panelSize.beginDrag(
+            isFind: appState.knotFindController.isActive,
+            panel: panel.frame.size,
+            region: marker?.region,
+            regionHeight: marker?.height ?? 0
+        )
+        appState.pauseIdle()
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard sender === panel, isPanelLiveResizing else { return frameSize }
+        panelSize.drag(to: frameSize)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        guard lastContentSize.width > 0 && lastContentSize.height > 0 else { return frameSize }
+        return NSSize(width: ceil(lastContentSize.width), height: ceil(lastContentSize.height))
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
+        isPanelLiveResizing = false
+        let marker = panel.contentView.flatMap { KnotResizableRegion.find(in: $0) }
+        panelSize.endDrag(regionHeight: marker?.height)
+        updatePanelSize(lastContentSize)
+        panel.invalidateShadow()
+        if !appState.knotFindController.isActive {
+            appState.resetIdle()
+        }
+    }
+
     private func updatePanelSize(_ contentSize: CGSize) {
         // The SwiftUI size preference can arrive before the panel exists and is not re-sent
         // while unchanged, so remember it for showPanel().
         if contentSize.width > 0 && contentSize.height > 0 {
             lastContentSize = contentSize
         }
-        guard let panel else { return }
+        guard let panel, !isPanelLiveResizing else { return } // KNOT-HOOK
         let rawWidth = contentSize.width > 0 ? contentSize.width : currentPanelWidth
-        let targetWidth = min(max(ceil(rawWidth), 440), 680)
-        let targetHeight = min(max(ceil(contentSize.height), 76), 760)
+        let targetWidth = min(max(ceil(rawWidth), 440), panelSize.screen.width) // KNOT-HOOK
+        let targetHeight = min(max(ceil(contentSize.height), 76), panelSize.maxHeight) // KNOT-HOOK
         var frame = panel.frame
         guard abs(frame.height - targetHeight) > 0.5 || abs(frame.width - targetWidth) > 0.5 else { return }
 
@@ -956,13 +1003,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             knotSettings.reloadTaxonomyIfChanged()
         }
 
-        // KNOT-HOOK: match KnotPanel frame autosave name and active mode width (440 Capture / 680 Find)
-        let panelWidth = currentPanelWidth
+        // KNOT-HOOK: match KnotPanel frame autosave name and active mode width
         if !panel.setFrameUsingName("KnotPanel") {
             if let button = statusItem.button, let buttonWindow = button.window {
                 let buttonRect = button.convert(button.bounds, to: nil)
                 let screenRect = buttonWindow.convertToScreen(buttonRect)
-                let panelX = screenRect.midX - panelWidth / 2
+                let panelX = screenRect.midX - currentPanelWidth / 2
                 let panelY = screenRect.minY - 4
                 panel.setFrameTopLeftPoint(NSPoint(x: panelX, y: panelY))
             } else if let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
@@ -971,6 +1017,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 panel.setFrameTopLeftPoint(NSPoint(x: panelX, y: panelY))
             }
         }
+        syncPanelScreenSize()
+        let panelWidth = currentPanelWidth
         if lastContentSize.height > 0 {
             updatePanelSize(CGSize(width: panelWidth, height: lastContentSize.height))
         } else if let fittingSize = panel.contentView?.fittingSize, fittingSize.height > 0 {
@@ -1613,52 +1661,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Hide dock icon again
             NSApp.setActivationPolicy(.accessory)
         }
-    }
-
-    // KNOT-HOOK: handle Cmd+V in Knot composing mode (file URLs -> attachments, images -> PNG attachment, preserving text when both exist)
-    private func handleComposingPaste(into textView: NSTextView) {
-        let pasteboard = NSPasteboard.general
-
-        if let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
-            appState.knotController.importAttachments(from: urls)
-            return
-        }
-
-        // Office apps and Numbers put a preview image next to copied text, so real text wins:
-        // the image is kept only when there is no text, or the text is just a link
-        // (browsers' "Copy Image" often adds the image URL).
-        let text = (pasteboard.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let textIsOnlyLink = !text.contains(where: \.isWhitespace)
-            && (text.hasPrefix("http://") || text.hasPrefix("https://"))
-        if text.isEmpty || textIsOnlyLink, let pngData = extractPNGImageData(from: pasteboard) {
-            appState.knotController.importPastedImage(data: pngData)
-            return
-        }
-
-        textView.paste(nil)
-    }
-
-    // KNOT-HOOK: read PNG or convert TIFF image data from pasteboard to PNG
-    private func extractPNGImageData(from pasteboard: NSPasteboard) -> Data? {
-        if let png = pasteboard.data(forType: .png), !png.isEmpty {
-            return png
-        }
-        if let tiff = pasteboard.data(forType: .tiff), !tiff.isEmpty {
-            if let rep = NSBitmapImageRep(data: tiff),
-               let png = rep.representation(using: .png, properties: [:]) {
-                return png
-            }
-            if let image = NSImage(data: tiff),
-               let fallbackTiff = image.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: fallbackTiff),
-               let png = rep.representation(using: .png, properties: [:]) {
-                return png
-            }
-        }
-        return nil
     }
 
     /// Recursively find the NSTextView inside the view hierarchy.

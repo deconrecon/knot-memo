@@ -34,4 +34,33 @@ struct AttachmentLinksTests {
         [旧写法](../assets/2026-12/issue%231%20%282%29.pdf)，别的图 ![](../assets/2026-12/别的.png)
         """)
     }
+
+    @Test("markdownLink formats image and file links with escaped labels and encoded paths")
+    func markdownLinkFormatting() {
+        let img = AttachmentRef(
+            relativePath: "assets/2026-12/截图 (1).png",
+            originalFilename: "截图 [1].png"
+        )
+        let pdf = AttachmentRef(
+            relativePath: "assets/2026-12/报价单 #2.pdf",
+            originalFilename: "报价单.pdf"
+        )
+        #expect(AttachmentLinks.markdownLink(to: img) == #"![截图 \[1\].png](../assets/2026-12/截图%20%281%29.png)"#)
+        #expect(AttachmentLinks.markdownLink(to: pdf) == "[报价单.pdf](../assets/2026-12/报价单%20%232.pdf)")
+    }
+
+    @Test("naming appends localized attachment list after text and handles empty text or empty list")
+    func namingFormatting() {
+        let a = AttachmentRef(relativePath: "assets/2026-12/a.png", originalFilename: "a.png")
+        let b = AttachmentRef(relativePath: "assets/2026-12/b.pdf", originalFilename: "b.pdf")
+
+        #expect(AttachmentLinks.naming([], after: "原样文字", language: .zhHans) == "原样文字")
+        #expect(AttachmentLinks.naming([], after: "", language: .en) == "")
+
+        #expect(AttachmentLinks.naming([a, b], after: "下午三点", language: .zhHans) == "下午三点（附件：a.png、b.pdf）")
+        #expect(AttachmentLinks.naming([a, b], after: "   ", language: .zhHans) == "（附件：a.png、b.pdf）")
+
+        #expect(AttachmentLinks.naming([a, b], after: "3 PM", language: .en) == "3 PM (attachments: a.png, b.pdf)")
+        #expect(AttachmentLinks.naming([a, b], after: "", language: .en) == "(attachments: a.png, b.pdf)")
+    }
 }

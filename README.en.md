@@ -29,12 +29,13 @@ The interface is available in Simplified Chinese and English (the screenshots sh
 - **Preview**: shows the file name and category first. Click the title or body to edit, `⌘L` to change the category, `⌘T` to add a tag, Return to save.
 - **Find**: `⌘F` opens search; the panel widens into a list on the left and the full note on the right. If nothing matches, Return turns your query into a new memory. `⌘E` edits the title and body in place; right-click to reveal a memory in Finder, archive it (undoable) or move it to the Trash. File names are the title, with (2) added on a clash.
 - **Supplement**: click **+ Supplement** at the end of a preview or right-click **Supplement...** to add or correct details; AI merges them into the note for you to review before saving, or append them directly without AI.
+- **Version history**: before AI changes a memory, or you edit or supplement it in Find, the previous version is kept (up to 30 per memory, in `.knot/history/`). In Find, click "Changed …" under the preview title to see the differences, and press `⌘↩` to restore. Ticking a to-do or changing importance keeps no version.
 - **To-dos**: any `- [ ]` in a note is a to-do, no separate category needed. The **☐ To-Dos** filter in Find gathers unfinished items from every category, sorted by due date (`📅 2026-12-23`); click a checkbox in the preview to tick it off, in the same format as the Obsidian Tasks plugin.
 - **Importance**: each memory is ★ Important, Normal or ⏳ Temporary. AI suggests a level when organizing; change it before saving or via right-click in Find. Important memories rank first in search and INDEX.md, with a **★ Important** filter in Find. Temporary ones are moved to `.knot/archive/` inside the library when they expire (30 days by default, extended when edited) — never deleted, and one click undoes it. Memories with open to-dos or referenced by others are kept.
 - **Pin**: the panel hides when you click elsewhere; click the pin at the bottom right to keep it on screen.
 - **Background organizing**: press `esc` while the AI is working to hide the panel. When it finishes, a dot appears on the menu-bar icon until you confirm.
 - **Three looks**: Paper (素笺), Ruler (绳尺) and Clear (澄明), each in light and dark; the Settings window follows the theme.
-- **Agent-friendly**: the memory folder keeps an `INDEX.md` and an `AGENTS.md` up to date, and the bundled `knot-mcp` server lets Claude Code and other MCP clients search, read and add memories.
+- **Agent-friendly**: the memory folder keeps an `INDEX.md` and an `AGENTS.md` up to date, and the bundled `knot-mcp` server lets Claude Code and other MCP clients search, read, add and change memories.
 - **Any model**: any OpenAI-compatible endpoint works, such as a local Ollama, LM Studio or oMLX, or a cloud service. Thinking effort is configurable.
 
 ![Find](docs/images/find.png)
@@ -92,12 +93,13 @@ If the folder is inside Documents or Desktop, macOS asks for folder access the f
 | Find | `⌘E` | Edit the selected memory |
 | Editing | `⌘S` / `esc` | Save / cancel (press `esc` twice to discard changes) |
 | Supplement | `⌘↩` / `⌘⇧↩` | Merge with AI / append directly |
+| Version history | `⌘↩` / `esc` | Restore this version / go back |
 | Find | `⌘N` | Back to Capture |
 | Panel | `esc` | Hide (organizing continues in the background); hold to discard the draft |
 
 ## What a memory looks like
 
-Each memory is one file at `<library>/<category>/<date>-<title>.md`; images and other attachments go to `<library>/assets/<year>-<month>/`:
+Each memory is one file at `<library>/<category>/<title>.md`; images and other attachments go to `<library>/assets/<year>-<month>/`:
 
 ```markdown
 ---
@@ -129,7 +131,9 @@ The default categories are Work, Research, Gotchas, Ideas, Reference, Life and I
 
 ## Use from other agents (MCP)
 
-`Knot.app` contains an MCP server, `knot-mcp`, with four tools: `remember`, `search_memories`, `read_memory` and `list_categories`. It uses the library folder from Knot's settings by default; override it with `--root <path>` or the `KNOT_ROOT` environment variable.
+`Knot.app` contains an MCP server, `knot-mcp`, with five tools: `remember` (add a memory), `update_memory` (change an existing one), `search_memories`, `read_memory` and `list_categories`. It uses the library folder from Knot's settings by default; override it with `--root <path>` or the `KNOT_ROOT` environment variable.
+
+`update_memory` is meant to be used only when you ask: it can replace a few sentences, append at the end, tick off to-dos, and change the title and tags. Your original words (the "Original Record") cannot be changed, and the previous version is kept before every change.
 
 For Claude Code:
 

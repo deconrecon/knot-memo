@@ -237,15 +237,16 @@ public final class IndexBuilder: @unchecked Sendable {
         ## 两步查找法（推荐）
         1. **先定位**：先读取 `INDEX.md`，按类目、标题、标签和摘要筛选候选文件；或直接对各子目录的 frontmatter（`tags`/`title`/`category`）做关键词检索。
         2. **再细读**：只打开命中的具体 Markdown 文件（同时留意文末 `## 原始记录` / `## Original Record` 中的原话与问答），避免一次性扫描全部文件浪费上下文。
-        3. **参考优先级**：优先参考 `INDEX.md` 顶部的 `★ 重要记忆` 与 `importance: high` 条目；不要把 `importance: low` 的临时记忆当作长期事实；忽略 `.knot/archive/`（那里是到期归档的临时记忆）。
+        3. **参考优先级**：优先参考 `INDEX.md` 顶部的 `★ 重要记忆` 与 `importance: high` 条目；不要把 `importance: low` 的临时记忆当作长期事实；忽略 `.knot/archive/`（那里是到期归档的临时记忆）和 `.knot/history/`（记忆的旧版）。
 
         ## 权限约束
         - **默认只读**：外部 AI Agent 对本记忆库默认只有只读权限。除非用户明确指令，禁止新建、修改、重命名或删除此目录下的任何记忆文件或索引文件。
         - **新增记忆**：已接入 knot-mcp 的 Agent 需要新增记忆时，用 knot-mcp 的 `remember` 工具，不要直接新建文件；未接入的仍按默认只读处理。
+        - **修改记忆**：用户要求修改、补充或勾掉某条记忆里的内容时，已接入 knot-mcp 的 Agent 用 `update_memory` 工具，不要直接改文件；它会留旧版，用户能在结绳里恢复。用户没有要求就不要改，唯一的例外是更正自己在同一次会话里刚存的记忆。`## 原始记录` 是用户原话，不要改。
 
         ---
 
-        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`, `importance`, `expires`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Prioritize `★ Important` (`importance: high`) notes, do not treat temporary notes (`importance: low`, with `expires`) as long-term facts, and ignore `.knot/archive/` (archived expired temporary memories). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it. Agents connected to knot-mcp should use its `remember` tool to add new memories rather than creating files directly; agents without knot-mcp remain read-only by default.
+        **English Summary**: This directory is a personal memory vault maintained by Knot. Each memory is a standalone Markdown file organized into category subfolders with YAML frontmatter (`id`, `title`, `category`, `tags`, `summary`, `created`, `updated`, `status`, `model`, `source`, `importance`, `expires`). Use a two-step lookup: read `INDEX.md` (or grep frontmatter) first, then open only matching notes (including the `## Original Record` / `## 原始记录` section). Note `status` (`organized` vs `raw`). Prioritize `★ Important` (`importance: high`) notes, do not treat temporary notes (`importance: low`, with `expires`) as long-term facts, and ignore `.knot/archive/` (archived expired temporary memories) and `.knot/history/` (previous versions of memories). Treat this directory as **read-only by default** unless the user explicitly asks you to modify it. Agents connected to knot-mcp should use its `remember` tool to add new memories rather than creating files directly. When the user asks to change, extend or tick off something in a memory, use `update_memory` instead of editing the file; it keeps the previous version, which the user can restore in Knot. Do not change memories unasked, except to correct one you saved earlier in the same conversation, and leave `## Original Record` / `## 原始记录` (the user's own words) as it is. Agents without knot-mcp remain read-only by default.
         """
     }
 

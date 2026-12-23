@@ -154,7 +154,7 @@ struct KnotMCPTests {
         #expect(parseErr["error"]?["code"]?.intValue == -32700)
     }
 
-    @Test("tools/list exposes all four tools with parameter schemas")
+    @Test("tools/list exposes all five tools with parameter schemas")
     func toolsListDefinitions() async throws {
         let server = makeServer(rootURL: nil)
 
@@ -166,7 +166,7 @@ struct KnotMCPTests {
 
         let tools = try #require(resp["result"]?["tools"]?.arrayValue)
         let names = tools.compactMap { $0["name"]?.stringValue }
-        #expect(names == ["remember", "search_memories", "read_memory", "list_categories"])
+        #expect(names == ["remember", "update_memory", "search_memories", "read_memory", "list_categories"])
 
         let rememberTool = try #require(tools.first { $0["name"]?.stringValue == "remember" })
         let rememberProps = try #require(rememberTool["inputSchema"]?["properties"]?.objectValue)
@@ -526,7 +526,7 @@ struct KnotMCPTests {
         }
     }
 
-    @Test("All four MCP tools return an error and create nothing when the configured root folder does not exist")
+    @Test("All five MCP tools return an error and create nothing when the configured root folder does not exist")
     func missingConfiguredRootDirectoryErrorsWithoutCreatingFolder() async throws {
         let parent = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -547,6 +547,7 @@ struct KnotMCPTests {
             (102, "search_memories", ["query": .string("测试")]),
             (103, "read_memory", ["path": .string("Work/note.md")]),
             (104, "list_categories", [:]),
+            (105, "update_memory", ["path": .string("Work/note.md"), "append": .string("正文")]),
         ]
 
         for call in calls {

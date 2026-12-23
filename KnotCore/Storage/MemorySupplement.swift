@@ -180,7 +180,7 @@ public enum MemorySupplement {
         )
     }
 
-    private static func localAttachmentTargets(in text: String) -> [String] {
+    static func localAttachmentTargets(in text: String) -> [String] {
         var targets = AttachmentLinks.referencedPaths(in: text)
         for embed in AttachmentLinks.wikiEmbedTargets(in: text) {
             if let normalized = AttachmentLinks.normalizeLinkTarget(embed, stripBlockCaret: true) {
@@ -210,12 +210,15 @@ public enum MemorySupplement {
             return existing + "\n\n" + entry
         }
 
-        var parts: [String] = ["## \(L10n.noteRawRecordHeading.text(language))"]
-        if originalStatus == .raw && !originalMain.isEmpty {
-            parts.append(quoteLines(originalMain))
-        }
-        parts.append(entry)
-        return parts.joined(separator: "\n\n")
+        let section = originalStatus == .raw && !originalMain.isEmpty
+            ? quotedOriginalSection(originalMain, language: language)
+            : "## \(L10n.noteRawRecordHeading.text(language))"
+        return section + "\n\n" + entry
+    }
+
+    /// The original record heading followed by `original` quoted line by line.
+    static func quotedOriginalSection(_ original: String, language: ResolvedLanguage) -> String {
+        "## \(L10n.noteRawRecordHeading.text(language))\n\n\(quoteLines(original))"
     }
 
     private static func quoteLines(_ text: String) -> String {

@@ -913,6 +913,28 @@ struct KnotPanelShellView: View {
 
                 Spacer(minLength: 4)
             }
+        } else if let history = findController.historyState {
+            // KNOT-HOOK: history view footer
+            let canRestore = findController.canRestoreSelectedVersion
+            KnotKeycapActionButton(
+                keycap: "⌘↩",
+                label: settings.t(.findHistoryRestore),
+                action: { findController.restoreSelectedVersion() }
+            )
+            .disabled(!canRestore)
+            // A diff still being read is not "nothing to restore", so it must not flash grey.
+            .opacity(history.isRestoring || (history.diff != nil && !canRestore) ? 0.45 : 1.0)
+            .accessibilityLabel(settings.t(.findHistoryRestore))
+
+            KnotKeycapActionButton(
+                keycap: "esc",
+                label: settings.t(.findHistoryBack),
+                action: { findController.closeHistory() }
+            )
+            .disabled(history.isRestoring)
+            .opacity(history.isRestoring ? 0.45 : 1.0)
+
+            Spacer(minLength: 4)
         } else if findController.pendingDeletePath != nil {
             // KNOT-HOOK: mouse-only delete confirmation footer bar
             let displayTitle = Self.truncatedDeleteTitle(findController.pendingDeleteTitle ?? "")

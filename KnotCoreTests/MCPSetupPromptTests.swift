@@ -43,12 +43,12 @@ struct MCPSetupPromptTests {
         #expect(!en.contains("\"\(path)\""))
     }
 
-    @Test("Chinese prompt lists all four MCP tool names")
-    func chinesePromptIncludesAllFourToolNames() {
+    @Test("Chinese prompt lists all five MCP tool names")
+    func chinesePromptIncludesAllFiveToolNames() {
         let path = "/Applications/Knot.app/Contents/MacOS/knot-mcp"
         let zh = MCPSetupPrompt.text(commandPath: path, language: .zhHans)
 
-        for toolName in ["remember", "search_memories", "read_memory", "list_categories"] {
+        for toolName in ["remember", "update_memory", "search_memories", "read_memory", "list_categories"] {
             #expect(zh.contains(toolName), "Expected Chinese prompt to contain \(toolName)")
         }
     }

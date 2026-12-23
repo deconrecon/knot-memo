@@ -189,6 +189,15 @@ extension AppDelegate {
             }
         }
 
+        // KNOT-HOOK: developer aid — Find history flow (preview -> history -> Down -> Return -> Cmd+Return -> history again -> Esc)
+        // (only when both KNOT_DEBUG_SNAPSHOT_DIR and KNOT_DEBUG_HISTORY_FLOW=1 are set; restores for real)
+        if KnotDebugSnapshot.directory != nil,
+           ProcessInfo.processInfo.environment["KNOT_DEBUG_HISTORY_FLOW"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.runDebugHistoryFlow()
+            }
+        }
+
         // KNOT-HOOK: developer aid — rebuild INDEX.md / AGENTS.md 1s after launch and log outcome to stderr
         if ProcessInfo.processInfo.environment["KNOT_DEBUG_REBUILD_INDEX"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -293,6 +302,89 @@ extension AppDelegate {
                 }
             }
         }
+    }
+
+    // KNOT-HOOK: automated Find history debug flow (KNOT_DEBUG_SNAPSHOT_DIR + KNOT_DEBUG_HISTORY_FLOW=1)
+    private func runDebugHistoryFlow() {
+        if !isPanelVisible {
+            showPanel()
+        }
+        appState.knotFindController.enter()
+        waitForDebugFindResultsAndStartHistoryFlow(attempt: 0)
+    }
+
+    private func waitForDebugFindResultsAndStartHistoryFlow(attempt: Int) {
+        let find = appState.knotFindController
+        let ready = find.hasLoadedSnapshot && !find.isLoading && !find.results.isEmpty
+        if !ready && attempt < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.waitForDebugFindResultsAndStartHistoryFlow(attempt: attempt + 1)
+            }
+            return
+        }
+
+        guard let index = find.results.firstIndex(where: { find.lastChangedDate(for: $0.relativePath) != nil }) else {
+            try? FileHandle.standardError.write(contentsOf: Data("[KNOT-HISTORY-DEBUG] error=no memory with history\n".utf8))
+            return
+        }
+        find.select(index: index)
+
+        // Keys go through NSApp so AppDelegate's key monitor and EscapeKeyMonitor are exercised too.
+        let steps: [(String, () -> Void)] = [
+            ("history-0-preview", {}),
+            ("history-1-open", { find.beginHistorySelected() }), // the link has no key
+            ("history-2-second", { [weak self] in self?.sendDebugKey(125, "\u{F701}", [.numericPad, .function]) }),
+            ("history-3-return", { [weak self] in self?.sendDebugKey(36, "\r") }),
+            ("history-4-restored", { [weak self] in self?.sendDebugKey(36, "\r", .command) }),
+            ("history-5-reopened", { find.beginHistorySelected() }),
+            ("history-6-closed", { [weak self] in self?.sendDebugKey(53, "\u{1b}") }),
+        ]
+        for (step, (label, action)) in steps.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) * 1.2) { [weak self] in
+                if step > 0, self?.panel.isKeyWindow == false {
+                    self?.panel.makeKey()
+                }
+                action()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.logDebugHistoryStep(step)
+                    KnotDebugSnapshot.captureVisibleWindows(label: label)
+                }
+            }
+        }
+    }
+
+    private func sendDebugKey(_ keyCode: UInt16, _ characters: String, _ modifiers: NSEvent.ModifierFlags = []) {
+        func send(_ type: NSEvent.EventType) {
+            guard let event = NSEvent.keyEvent(
+                with: type,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: characters,
+                charactersIgnoringModifiers: characters,
+                isARepeat: false,
+                keyCode: keyCode
+            ) else {
+                return
+            }
+            NSApp.sendEvent(event)
+        }
+        send(.keyDown)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            send(.keyUp)
+        }
+    }
+
+    private func logDebugHistoryStep(_ step: Int) {
+        let find = appState.knotFindController
+        let history = find.historyState
+        let toast = find.toastMessage == nil ? "-" : (find.toastIsError ? "error" : "ok")
+        let line = "[KNOT-HISTORY-DEBUG] step=\(step) key=\(panel.isKeyWindow) visible=\(isPanelVisible) "
+            + "open=\(history != nil) selected=\(history.map { String($0.selectedIndex) } ?? "-") "
+            + "versions=\(history?.versions.count ?? 0) canRestore=\(find.canRestoreSelectedVersion) toast=\(toast)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
     }
 
     // KNOT-HOOK: automated Find supplement debug flow (KNOT_DEBUG_SUPPLEMENT_FLOW=1)

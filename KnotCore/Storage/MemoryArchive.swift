@@ -229,6 +229,7 @@ public extension MemoryStore {
             var failures: [ArchiveFailureItem] = []
             var candidateAttachmentPaths: [String] = []
             var seenAttachmentPaths: Set<String> = []
+            var archivedHistoryKeys: Set<String> = []
 
             for rawPath in relativePaths {
                 let normalizedRel = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,6 +266,9 @@ public extension MemoryStore {
                     let primaryDest = destDir.appendingPathComponent(fileName, isDirectory: false)
                     let destURL = resolveArchiveCollisionFreeURL(for: primaryDest)
                     try fileManager.moveItem(at: noteURL, to: destURL)
+                    archivedHistoryKeys.insert(
+                        Self.historyKey(noteID: decodedNote.id, relativePath: normalizedRel).lowercased()
+                    )
 
                     let archivedRelPath = "\(Self.archiveRelativeRoot)/\(categoryFolder)/\(destURL.lastPathComponent)"
                     archivedItems.append(ArchivedMemoryItem(
@@ -287,7 +291,11 @@ public extension MemoryStore {
             }
 
             if !candidateAttachmentPaths.isEmpty {
-                let scan = collectReferencingMarkdown()
+                // The archived memories' own versions must not hold their attachments back. A key that a
+                // remaining memory shares (or might share) still counts.
+                let excludedKeys = historyKeysInUse(includingArchive: false)
+                    .map { archivedHistoryKeys.subtracting($0) } ?? []
+                let scan = collectReferencingMarkdown(excludingHistoryKeys: excludedKeys)
                 let referenceIndex = AttachmentReferenceIndex(
                     contents: scan.contents,
                     hadUnreadable: scan.hadUnreadable
@@ -406,6 +414,7 @@ public extension MemoryStore {
             var restoredAttachments: [ArchivedAttachmentMove] = []
             var failures: [RestoreFailureItem] = []
             var renamedAttachments: [String: String] = [:]
+            var restoredHistoryKeys: [String] = []
 
             // Restore attachments first so any collision renames can be reflected in the restored notes' links.
             for att in entry.attachments {
@@ -485,7 +494,7 @@ public extension MemoryStore {
                     let restoredTitle: String
                     switch effectiveReason {
                     case .expired:
-                        let (originalText, decodedNote, fallbackDate) = try readNote(at: targetURL)
+                        let (originalText, decodedNote, fallbackDate, _) = try readNote(at: targetURL)
                         var note = decodedNote
                         note = MemoryImportancePolicy.applying(
                             .normal,
@@ -515,7 +524,7 @@ public extension MemoryStore {
 
                     case .manual:
                         if !renamedAttachments.isEmpty {
-                            let (originalText, decodedNote, fallbackDate) = try readNote(at: targetURL)
+                            let (originalText, decodedNote, fallbackDate, _) = try readNote(at: targetURL)
                             let updatedBody = AttachmentLinks.rewritingAssetLinks(
                                 in: decodedNote.body,
                                 renames: renamedAttachments
@@ -537,6 +546,11 @@ public extension MemoryStore {
 
                     let categoryFolder = targetDir.lastPathComponent
                     let restoredRelPath = "\(categoryFolder)/\(targetURL.lastPathComponent)"
+                    if !renamedAttachments.isEmpty, let note = try? readNote(at: targetURL).note {
+                        restoredHistoryKeys.append(
+                            Self.historyKey(noteID: note.id, relativePath: item.originalPath)
+                        )
+                    }
                     restoredItems.append(RestoredMemoryItem(
                         archivedPath: item.archivedPath,
                         restoredPath: restoredRelPath,
@@ -547,6 +561,17 @@ public extension MemoryStore {
                         path: item.archivedPath,
                         reason: error.localizedDescription
                     ))
+                }
+            }
+
+            // A key shared with a memory that was not restored keeps its links: they may mean the other file.
+            if !restoredHistoryKeys.isEmpty {
+                let restoredPaths = Set(restoredItems.map(\.restoredPath))
+                let otherKeys = Set(((try? loadAllMemories()) ?? [])
+                    .filter { !restoredPaths.contains($0.relativePath) }
+                    .map { Self.historyKey(noteID: $0.note.id, relativePath: $0.relativePath).lowercased() })
+                for key in restoredHistoryKeys where !otherKeys.contains(key.lowercased()) {
+                    rewriteHistoryAssetLinks(key: key, renames: renamedAttachments)
                 }
             }
 

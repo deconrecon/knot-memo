@@ -450,6 +450,11 @@ struct KnotFindView: View {
             Button(settings.t(.findActionSupplementEllipsis)) {
                 findController.beginSupplement(relativePath: result.relativePath)
             }
+            if findController.lastChangedDate(for: result.relativePath) != nil {
+                Button(settings.t(.findHistory)) {
+                    findController.beginHistory(relativePath: result.relativePath)
+                }
+            }
             Menu(settings.t(.findActionImportance)) {
                 let currentImportance = findController.entry(for: result.relativePath)?.note.importance ?? result.importance
                 ForEach([MemoryImportance.high, .normal, .low], id: \.self) { level in
@@ -540,6 +545,8 @@ struct KnotFindView: View {
             editorColumn(editState: editState)
         } else if let supplementState = findController.supplementState {
             supplementColumn(supplementState: supplementState)
+        } else if let historyState = findController.historyState {
+            historyColumn(historyState)
         } else {
             previewColumn
         }
@@ -614,12 +621,18 @@ struct KnotFindView: View {
                         .foregroundColor(theme.text)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    if !metaLine.isEmpty {
-                        Text(metaLine)
+                    let changed = findController.lastChangedDate(for: entry.relativePath)
+                    if !metaLine.isEmpty || changed != nil {
+                        Text(previewMetadata(metaLine, changed: changed))
                             .font(.system(size: 12.5))
                             .foregroundColor(theme.text2)
+                            .tint(theme.accent)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 6)
+                            .environment(\.openURL, OpenURLAction { _ in
+                                findController.beginHistorySelected()
+                                return .handled
+                            })
                     }
 
                     KnotMarkdownPreviewView(
@@ -746,6 +759,224 @@ struct KnotFindView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(KnotEditFocusAnchor(focusSignal: findController.supplementFocusSignal))
         .id("supplement-\(supplementState.relativePath)")
+    }
+
+    // KNOT-HOOK: metadata line ending in the link into history; one string so it wraps with the text
+    private func previewMetadata(_ metaLine: String, changed: Date?) -> AttributedString {
+        var text = AttributedString(metaLine)
+        guard let changed else { return text }
+        if !metaLine.isEmpty {
+            text += AttributedString(" · ")
+        }
+        var link = AttributedString(settings.tf(.findHistoryChangedAt, findController.historyTimeString(changed)))
+        link.link = URL(string: "knot-history:open")
+        link.foregroundColor = theme.accent
+        link.underlineStyle = .single
+        return text + link
+    }
+
+    // MARK: - History (KNOT-HOOK)
+
+    private static let historyRowHeight: CGFloat = 26
+    private static let historyVisibleRows = 5
+
+    private func historyColumn(_ history: KnotFindController.HistoryState) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(history.note.title)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(theme.text)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(settings.tf(.findHistoryCount, history.versions.count))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(theme.text2)
+            }
+            .padding(.top, 20)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
+
+            historyVersionList(history)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+            Rectangle()
+                .fill(theme.line)
+                .frame(height: 1)
+
+            ScrollView {
+                if let diff = history.diff {
+                    historyDiffView(diff)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            // A new version starts at the top again.
+            .id(history.versions[history.selectedIndex].fileName)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .id("history-\(history.relativePath)")
+    }
+
+    private func historyVersionList(_ history: KnotFindController.HistoryState) -> some View {
+        let selectedName = history.versions[history.selectedIndex].fileName
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(history.versions.enumerated()), id: \.element.fileName) { index, version in
+                        historyVersionRow(version, index: index, isSelected: index == history.selectedIndex)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(history.versions.count, Self.historyVisibleRows)) * Self.historyRowHeight)
+            .onChange(of: selectedName) { _, name in
+                proxy.scrollTo(name)
+            }
+        }
+    }
+
+    private func historyVersionRow(_ version: MemoryHistoryVersion, index: Int, isSelected: Bool) -> some View {
+        let isClearSelected = isSelected && theme.usesCardShell
+        let timeText = findController.historyTimeString(version.date)
+        let time = timeText.prefix(1).uppercased() + timeText.dropFirst() // "Today" starts the row
+        let label: String
+        switch version.action {
+        case .update: label = settings.tf(.findHistoryBeforeUpdate, version.actor)
+        case .edit: label = settings.t(.findHistoryBeforeEdit)
+        case .supplement: label = settings.t(.findHistoryBeforeSupplement)
+        case .append: label = settings.t(.findHistoryBeforeAppend)
+        case .restore: label = settings.t(.findHistoryBeforeRestore)
+        }
+
+        return Button(action: { findController.selectHistoryVersion(index: index) }) {
+            HStack(spacing: 8) {
+                Text(verbatim: time)
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundColor(isClearSelected ? .white : theme.text)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundColor(isClearSelected ? Color.white.opacity(0.88) : (isSelected ? theme.text : theme.text2))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: Self.historyRowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                    .fill(isSelected ? (theme.usesCardShell ? theme.accent : theme.line) : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(time), \(label)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .id(version.fileName)
+    }
+
+    @ViewBuilder
+    private func historyDiffView(_ diff: MemoryHistoryDiff) -> some View {
+        if diff.isEmpty {
+            historyNote(settings.t(diff.onlyWhitespaceDiffers ? .findHistoryWhitespaceOnly : .findHistorySame))
+        } else {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                historyNote(
+                    "\(settings.t(.findHistoryDiffHeading))    ＋ \(settings.t(.findHistoryDiffReturnsLegend))"
+                        + "   − \(settings.t(.findHistoryDiffGoesLegend))"
+                )
+                .padding(.bottom, 6)
+
+                ForEach(Array(historyDiffRows(diff).enumerated()), id: \.offset) { _, row in
+                    switch row {
+                    case .line(let kind, let text, let emphasis):
+                        historyDiffLine(kind, text, emphasis: emphasis)
+                    case .skip:
+                        historyNote("⋯")
+                            .padding(.leading, 14)
+                    case .space:
+                        Color.clear.frame(height: 6)
+                    }
+                }
+
+                if !diff.hunks.isEmpty, diff.unchangedLineCount > 0 {
+                    historyNote(settings.tf(.findHistoryUnchangedLines, diff.unchangedLineCount))
+                        .padding(.top, 6)
+                }
+            }
+        }
+    }
+
+    private enum HistoryDiffRow {
+        case line(MemoryHistoryDiff.Kind, String, Range<Int>?)
+        case skip, space
+    }
+
+    // One flat list: a lazy stack left rows out when hunks were nested `ForEach`es.
+    private func historyDiffRows(_ diff: MemoryHistoryDiff) -> [HistoryDiffRow] {
+        var rows: [HistoryDiffRow] = []
+        for change in diff.fieldChanges {
+            let format = historyFieldFormat(change.field)
+            rows.append(.line(.returns, settings.tf(format, change.restored), nil))
+            rows.append(.line(.goes, settings.tf(format, change.current), nil))
+        }
+        for (index, hunk) in diff.hunks.enumerated() {
+            if index > 0 {
+                rows.append(.skip)
+            } else if !diff.fieldChanges.isEmpty {
+                rows.append(.space)
+            }
+            rows += hunk.map { .line($0.kind, $0.text, $0.emphasis) }
+        }
+        return rows
+    }
+
+    private func historyFieldFormat(_ field: MemoryHistoryDiff.Field) -> L10n {
+        switch field {
+        case .title: return .findHistoryFieldTitle
+        case .tags: return .findHistoryFieldTags
+        case .summary: return .findHistoryFieldSummary
+        }
+    }
+
+    private func historyNote(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundColor(theme.text2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10)
+    }
+
+    private func historyDiffLine(
+        _ kind: MemoryHistoryDiff.Kind,
+        _ text: String,
+        emphasis: Range<Int>? = nil
+    ) -> some View {
+        let returns = kind == .returns
+        let color = Color(nsColor: returns ? .systemGreen : .systemRed)
+        var attributed = AttributedString(text)
+        if let emphasis, !emphasis.isEmpty, emphasis.upperBound <= attributed.characters.count {
+            let start = attributed.characters.index(attributed.startIndex, offsetBy: emphasis.lowerBound)
+            let end = attributed.characters.index(start, offsetBy: emphasis.count)
+            attributed[start..<end].backgroundColor = color.opacity(0.28)
+        }
+
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(verbatim: returns ? "＋" : "−")
+                .frame(width: 14)
+            Text(attributed)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 13))
+        .foregroundColor(theme.text)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.13))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(settings.t(returns ? .findHistoryLineReturns : .findHistoryLineGoes)) \(text)")
     }
 
     private func formattedMemoryDate(_ date: Date) -> String {

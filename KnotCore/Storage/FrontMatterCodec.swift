@@ -243,6 +243,13 @@ public enum FrontMatterCodec {
         return splitFrontMatterAndBody(normalizeNewlines(normalized)).0?.joined(separator: "\n")
     }
 
+    /// Whether the front matter itself says `status: raw`. `decode` also reports `.raw` when there is
+    /// no status at all, which is how handwritten notes read.
+    static func declaresRawStatus(_ markdown: String) -> Bool {
+        // Decoding with a different fallback tells a written value apart from the default.
+        decode(markdown, missingStatus: .organized).status == .raw
+    }
+
     /// Converts CRLF and CR to LF. The replacements are slow on long text and almost no memory
     /// contains a carriage return, so check first (this was half the time of reading a library).
     static func normalizeNewlines(_ text: String) -> String {
@@ -255,6 +262,14 @@ public enum FrontMatterCodec {
     public static func decode(
         _ markdown: String,
         fallbackDate: Date = Date(timeIntervalSince1970: 0)
+    ) -> MemoryNote {
+        decode(markdown, fallbackDate: fallbackDate, missingStatus: .raw)
+    }
+
+    private static func decode(
+        _ markdown: String,
+        fallbackDate: Date = Date(timeIntervalSince1970: 0),
+        missingStatus: MemoryStatus
     ) -> MemoryNote {
         var normalized = markdown
         if normalized.hasPrefix("\u{FEFF}") {
@@ -272,7 +287,7 @@ public enum FrontMatterCodec {
                 summary: "",
                 created: fallbackDate,
                 updated: fallbackDate,
-                status: .raw,
+                status: missingStatus,
                 model: nil,
                 source: "knot",
                 body: normalized
@@ -371,7 +386,7 @@ public enum FrontMatterCodec {
 
         let createdDate = scalars["created"].flatMap(parseDate) ?? fallbackDate
         let updatedDate = scalars["updated"].flatMap(parseDate) ?? createdDate
-        let status = scalars["status"].flatMap { MemoryStatus(rawValue: $0.lowercased()) } ?? .raw
+        let status = scalars["status"].flatMap { MemoryStatus(rawValue: $0.lowercased()) } ?? missingStatus
         let modelValue = scalars["model"].flatMap { $0.isEmpty ? nil : $0 }
         let sourceValue = scalars["source"].flatMap { $0.isEmpty ? nil : $0 } ?? "knot"
 

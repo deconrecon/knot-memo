@@ -20,7 +20,7 @@ public enum MCPSetupPrompt {
             不需要参数、环境变量或密钥。
             如果你是 Claude Code，直接运行：claude mcp add knot -s user -- \(quotedPath)
             其他工具请按各自的 MCP 配置方式添加。
-            添加后请列出它提供的工具（remember、search_memories、read_memory、list_categories），确认已经连上。
+            添加后请列出它提供的工具（remember、update_memory、search_memories、read_memory、list_categories），确认已经连上。
             """
         case .en:
             return """
@@ -29,7 +29,7 @@ public enum MCPSetupPrompt {
             No arguments, environment variables, or API keys are needed.
             If you are Claude Code, run: claude mcp add knot -s user -- \(quotedPath)
             For other tools, add it using their MCP configuration.
-            After adding it, please list the tools it provides (remember, search_memories, read_memory, list_categories) to confirm it is connected.
+            After adding it, please list the tools it provides (remember, update_memory, search_memories, read_memory, list_categories) to confirm it is connected.
             """
         }
     }

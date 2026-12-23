@@ -314,6 +314,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.appState.knotFindController.cancelPendingDelete()
                     return
                 }
+                if self.appState.knotFindController.historyState != nil {
+                    self.appState.knotFindController.closeHistory()
+                    return
+                }
             }
             self.hidePanel()
         }
@@ -433,6 +437,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         return nil
                     }
                     return event
+                }
+
+                // KNOT-HOOK: history view key bindings (Cmd+Return restore, arrows pick a version, plain Return does nothing)
+                if self.appState.knotFindController.historyState != nil, !hasIME {
+                    if isReturnKey {
+                        if mods == .command {
+                            self.appState.knotFindController.restoreSelectedVersion()
+                        }
+                        return nil
+                    }
+                    if mods.isEmpty, event.keyCode == 126 || event.keyCode == 125 {
+                        self.appState.knotFindController.moveHistorySelection(delta: event.keyCode == 126 ? -1 : 1)
+                        return nil
+                    }
                 }
 
                 if mods.isEmpty {

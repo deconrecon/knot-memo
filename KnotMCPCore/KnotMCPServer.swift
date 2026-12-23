@@ -16,6 +16,9 @@ public final class KnotMCPServer: @unchecked Sendable {
     public static let invalidParamsCode: Int64 = -32602
 
     private let toolExecutor: KnotMCPToolExecutor
+    // Requests are handled concurrently, so the name is guarded.
+    private let clientNameLock = NSLock()
+    private var clientName: String?
 
     public init(toolExecutor: KnotMCPToolExecutor = KnotMCPToolExecutor()) {
         self.toolExecutor = toolExecutor
@@ -137,6 +140,8 @@ public final class KnotMCPServer: @unchecked Sendable {
             )
         }
 
+        clientNameLock.withLock { clientName = params?["clientInfo"]?["name"]?.stringValue }
+
         let requestedVersion = params?["protocolVersion"]?.stringValue
         let negotiatedVersion: String
         if let requestedVersion, Self.supportedProtocolVersions.contains(requestedVersion) {
@@ -197,7 +202,11 @@ public final class KnotMCPServer: @unchecked Sendable {
             )
         }
 
-        let toolResult = await toolExecutor.callTool(name: toolName, arguments: arguments)
+        let toolResult = await toolExecutor.callTool(
+            name: toolName,
+            arguments: arguments,
+            clientName: clientNameLock.withLock { clientName }
+        )
         return makeResultResponse(id: id, result: toolResult.toJSONValue())
     }
 

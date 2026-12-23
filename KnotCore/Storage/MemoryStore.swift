@@ -117,11 +117,87 @@ public struct UpdateMemoryResult: Sendable {
 
 public enum MemoryUpdateError: Error, LocalizedError, Equatable, Sendable {
     case changedOnDisk
+    case staleRevision(current: String)
+    case historyNotSaved(String)
+    case invalidRequest(String)
 
     public var errorDescription: String? {
         switch self {
         case .changedOnDisk:
             return "Memory file was modified on disk"
+        case .staleRevision(let current):
+            return "The memory changed since it was read (current revision: \(current)). Read it again and redo the change. Nothing was changed."
+        case .historyNotSaved(let reason):
+            var cause = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            while cause.hasSuffix(".") || cause.hasSuffix("。") {
+                cause.removeLast()
+            }
+            return "The previous version could not be kept in .knot/history: \(cause). Check that the folder is writable, then retry. Nothing was changed."
+        case .invalidRequest(let explanation):
+            return "\(explanation) Nothing was changed."
+        }
+    }
+}
+
+/// An AI's change to an existing memory. Only the fields that are given are changed.
+public struct MemoryAgentUpdate: Sendable {
+    public var relativePath: String
+    public var edits: [MemoryTextEdit]
+    public var append: String?
+    public var content: String?
+    public var title: String?
+    public var tags: [String]?
+    public var summary: String?
+    public var importance: MemoryImportance?
+    public var expectedRevision: String?
+    public var actor: String
+
+    public init(
+        relativePath: String,
+        edits: [MemoryTextEdit] = [],
+        append: String? = nil,
+        content: String? = nil,
+        title: String? = nil,
+        tags: [String]? = nil,
+        summary: String? = nil,
+        importance: MemoryImportance? = nil,
+        expectedRevision: String? = nil,
+        actor: String
+    ) {
+        self.relativePath = relativePath
+        self.edits = edits
+        self.append = append
+        self.content = content
+        self.title = title
+        self.tags = tags
+        self.summary = summary
+        self.importance = importance
+        self.expectedRevision = expectedRevision
+        self.actor = actor
+    }
+}
+
+public struct MemoryAgentUpdateResult: Sendable {
+    public enum Field: String, Sendable { case title, body, tags, summary, importance }
+    public let relativePath: String
+    public let revision: String
+    /// Empty when the memory already had this content and nothing was written.
+    public let changedFields: [Field]
+    public let keptPreviousVersion: Bool
+    public let note: MemoryNote
+    public let indexError: Error?
+}
+
+/// What `saveAndRebuildIndex` does when the category already has a memory with the same title.
+public enum ExistingTitlePolicy: Sendable { case addSuffix, refuse }
+
+public enum MemorySaveError: Error, LocalizedError, Equatable, Sendable {
+    case titleExists(relativePath: String, title: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .titleExists(let relativePath, let title):
+            return "A memory titled \"\(title)\" already exists at \(relativePath). Update that memory, or use a more specific title. Nothing was saved."
         }
     }
 }
@@ -420,11 +496,32 @@ public final class MemoryStore: @unchecked Sendable {
                 throw MemoryTrashError.notFound(relativePath)
             }
             let noteContent = (try? String(contentsOf: noteURL, encoding: .utf8)) ?? ""
+            // Without a readable note its history key is unknown, so the history is left alone.
+            let historyKey = (try? readNote(at: noteURL)).map {
+                Self.historyKey(noteID: $0.note.id, relativePath: relativePath)
+            }
             try moveToTrash(noteURL)
 
             // Post-move steps must not throw: the memory itself is already trashed.
             var trashedAttachments: [String] = []
-            let candidates = Self.referencedAttachmentPaths(in: noteContent)
+            var candidates = Self.referencedAttachmentPaths(in: noteContent)
+            if let historyKey {
+                let directory = historyDirectory(forKey: historyKey)
+                if fileManager.fileExists(atPath: directory.path),
+                   let keysInUse = historyKeysInUse(includingArchive: true),
+                   !keysInUse.contains(historyKey.lowercased()) {
+                    let names = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
+                    for name in names.sorted() where name.lowercased().hasSuffix(".md") {
+                        let url = directory.appendingPathComponent(name, isDirectory: false)
+                        guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                        for path in Self.referencedAttachmentPaths(in: text) where !candidates.contains(path) {
+                            candidates.append(path)
+                        }
+                    }
+                    // If this fails, the versions stay and keep their attachments referenced below.
+                    try? moveToTrash(directory)
+                }
+            }
             if !candidates.isEmpty {
                 let scan = collectReferencingMarkdown()
                 let referenceIndex = AttachmentReferenceIndex(
@@ -470,7 +567,8 @@ public final class MemoryStore: @unchecked Sendable {
         retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
         taxonomy: Taxonomy,
         language: ResolvedLanguage = .zhHans,
-        indexBuilder: IndexBuilder? = nil
+        indexBuilder: IndexBuilder? = nil,
+        history: MemoryHistoryContext? = nil
     ) throws -> UpdateMemoryResult {
         let noteURL = try validatedMemoryURL(relativePath: relativePath)
 
@@ -480,7 +578,7 @@ public final class MemoryStore: @unchecked Sendable {
                 throw MemoryTrashError.notFound(relativePath)
             }
 
-            let (originalText, decodedNote, fallbackDate) = try readNote(at: noteURL)
+            let (originalText, decodedNote, fallbackDate, originalData) = try readNote(at: noteURL)
             var note = decodedNote
 
             guard Self.bodiesMatch(note.body, expected: expectedBody) else {
@@ -514,7 +612,15 @@ public final class MemoryStore: @unchecked Sendable {
                 fallbackDate: fallbackDate,
                 timeZone: timeZone
             )
-            try replaceFileContents(at: noteURL, with: markdown)
+            try writeKeepingHistory(
+                markdown,
+                to: noteURL,
+                relativePath: relativePath,
+                originalData: originalData,
+                originalNote: decodedNote,
+                updatedNote: note,
+                history: history
+            )
 
             let capturedIndexError = rebuildIndexCapturingError(
                 taxonomy: taxonomy,
@@ -554,7 +660,7 @@ public final class MemoryStore: @unchecked Sendable {
             throw MemoryTrashError.notFound(relativePath)
         }
 
-        let (_, existingNote, _) = try readNote(at: noteURL)
+        let existingNote = try readNote(at: noteURL).note
 
         let today = MemoryTasks.formatDate(now(), timeZone: timeZone)
         let updatedBody = try MemoryTasks.toggling(
@@ -596,7 +702,7 @@ public final class MemoryStore: @unchecked Sendable {
                 throw MemoryTrashError.notFound(relativePath)
             }
 
-            let (originalText, decodedNote, fallbackDate) = try readNote(at: noteURL)
+            let (originalText, decodedNote, fallbackDate, originalData) = try readNote(at: noteURL)
             var note = decodedNote
 
             let timestamp = now()
@@ -615,7 +721,15 @@ public final class MemoryStore: @unchecked Sendable {
                 fallbackDate: fallbackDate,
                 timeZone: timeZone
             )
-            try replaceFileContents(at: noteURL, with: markdown)
+            try writeKeepingHistory(
+                markdown,
+                to: noteURL,
+                relativePath: relativePath,
+                originalData: originalData,
+                originalNote: decodedNote,
+                updatedNote: note,
+                history: nil
+            )
 
             let capturedIndexError = rebuildIndexCapturingError(
                 taxonomy: taxonomy,
@@ -639,6 +753,240 @@ public final class MemoryStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - AI updates
+
+    /// Short content fingerprint of a memory file, used to detect changes since it was read.
+    public static func revision(of data: Data) -> String {
+        hexDigest(of: data, length: 12)
+    }
+
+    /// Applies an AI's change in place, keeping the previous version. Either everything in `update`
+    /// is applied or nothing is written.
+    public func updateMemoryFromAgentAndRebuildIndex(
+        _ update: MemoryAgentUpdate,
+        retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage = .zhHans,
+        indexBuilder: IndexBuilder? = nil
+    ) throws -> MemoryAgentUpdateResult {
+        let relativePath = update.relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let noteURL = try validatedMemoryURL(relativePath: relativePath)
+
+        let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
+        return try lock.withLock {
+            guard fileManager.fileExists(atPath: noteURL.path) else {
+                throw MemoryTrashError.notFound(relativePath)
+            }
+            let (originalText, original, fallbackDate, originalData) = try readNote(at: noteURL)
+            let currentRevision = Self.revision(of: originalData)
+            if let expected = update.expectedRevision, expected != currentRevision {
+                throw MemoryUpdateError.staleRevision(current: currentRevision)
+            }
+
+            var note = original
+            if let content = update.content {
+                guard update.edits.isEmpty, update.append == nil else {
+                    throw MemoryUpdateError.invalidRequest("content cannot be combined with edits or append.")
+                }
+                guard update.expectedRevision != nil else {
+                    throw MemoryUpdateError.invalidRequest("content needs the revision returned when the memory was read.")
+                }
+                note.body = try MemoryBodyEditor.replacingMain(of: original.body, with: content)
+            } else if !update.edits.isEmpty
+                || !(update.append ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                note.body = try MemoryBodyEditor.applying(
+                    edits: update.edits,
+                    append: update.append,
+                    to: original.body
+                )
+            }
+            let bodyChanged = !Self.sameBody(original.body, note.body)
+            if !bodyChanged {
+                note.body = original.body
+            } else if FrontMatterCodec.declaresRawStatus(originalText),
+                      MemoryBodyEditor.rawRecordRanges(in: original.body).isEmpty {
+                note.body = try MemoryBodyEditor.quotingOriginal(original.body, in: note.body, language: language)
+            }
+
+            if let title = update.title {
+                let singleLine = title
+                    .components(separatedBy: .newlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !singleLine.isEmpty else {
+                    throw MemoryUpdateError.invalidRequest("title cannot be empty.")
+                }
+                note.title = singleLine
+            }
+            if let tags = update.tags {
+                note.tags = normalizeTags(tags)
+            }
+            if let summary = update.summary {
+                note.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            var changed: [MemoryAgentUpdateResult.Field] = []
+            if note.title != original.title { changed.append(.title) }
+            if bodyChanged { changed.append(.body) }
+            if note.tags != original.tags { changed.append(.tags) }
+            if note.summary != original.summary { changed.append(.summary) }
+            let newImportance = update.importance.flatMap { $0 == original.importance ? nil : $0 }
+            if newImportance != nil { changed.append(.importance) }
+
+            guard !changed.isEmpty else {
+                return MemoryAgentUpdateResult(
+                    relativePath: relativePath,
+                    revision: currentRevision,
+                    changedFields: [],
+                    keptPreviousVersion: false,
+                    note: makeStoredEntry(
+                        relativePath: relativePath,
+                        fileURL: noteURL,
+                        text: originalText,
+                        note: original
+                    ).note,
+                    indexError: nil
+                )
+            }
+
+            let timestamp = now()
+            note.updated = timestamp
+            if let newImportance {
+                note = MemoryImportancePolicy.applying(
+                    newImportance,
+                    to: note,
+                    now: timestamp,
+                    retentionDays: retentionDays,
+                    timeZone: timeZone
+                )
+            } else {
+                note = MemoryImportancePolicy.extendingExpiry(
+                    of: note,
+                    now: timestamp,
+                    retentionDays: retentionDays,
+                    timeZone: timeZone
+                )
+            }
+
+            let markdown = FrontMatterCodec.applying(
+                note,
+                to: Self.textKeepingBOM(originalText, data: originalData),
+                fallbackDate: fallbackDate,
+                timeZone: timeZone
+            )
+            try requireRoundTrip(of: note, in: markdown)
+            let kept = try writeKeepingHistory(
+                markdown,
+                to: noteURL,
+                relativePath: relativePath,
+                originalData: originalData,
+                originalNote: original,
+                updatedNote: note,
+                history: MemoryHistoryContext(action: .update, actor: update.actor)
+            )
+
+            let capturedIndexError = rebuildIndexCapturingError(
+                taxonomy: taxonomy,
+                language: language,
+                indexBuilder: indexBuilder
+            )
+            let written = FrontMatterCodec.decode(markdown, fallbackDate: fallbackDate)
+            return MemoryAgentUpdateResult(
+                relativePath: relativePath,
+                revision: Self.revision(of: Data(markdown.utf8)),
+                changedFields: changed,
+                keptPreviousVersion: kept,
+                note: makeStoredEntry(
+                    relativePath: relativePath,
+                    fileURL: noteURL,
+                    text: markdown,
+                    note: written
+                ).note,
+                indexError: capturedIndexError
+            )
+        }
+    }
+
+    // MARK: - Writing with history
+
+    /// The one way an existing memory is rewritten (caller holds the lock). With `history`, the old bytes
+    /// are saved first whenever title, tags, summary or body change; if that fails the memory is not touched.
+    /// Returns whether a version was kept.
+    @discardableResult
+    func writeKeepingHistory(
+        _ markdown: String,
+        to url: URL,
+        relativePath: String,
+        originalData: Data,
+        originalNote: MemoryNote,
+        updatedNote: MemoryNote,
+        history: MemoryHistoryContext?
+    ) throws -> Bool {
+        guard let history, Self.contentDiffers(originalNote, updatedNote) else {
+            try replaceFileContents(at: url, with: markdown)
+            return false
+        }
+
+        let key = Self.historyKey(noteID: originalNote.id, relativePath: relativePath)
+        let existing = historyVersions(noteID: originalNote.id, relativePath: relativePath)
+        let versionURL: URL
+        do {
+            versionURL = try writeHistoryVersion(originalData, key: key, context: history, existing: existing)
+        } catch {
+            throw MemoryUpdateError.historyNotSaved(error.localizedDescription)
+        }
+        do {
+            try replaceFileContents(at: url, with: markdown)
+        } catch {
+            try? fileManager.removeItem(at: versionURL)
+            removeHistoryDirectoryIfEmpty(versionURL.deletingLastPathComponent())
+            throw error
+        }
+        pruneHistory(key: key, previousNewest: existing.first, keptData: originalData)
+        return true
+    }
+
+    /// Refuses a write that would read back differently, e.g. a body that starts to look like front matter.
+    func requireRoundTrip(of note: MemoryNote, in markdown: String) throws {
+        let decoded = FrontMatterCodec.decode(markdown)
+        guard decoded.title == note.title,
+              decoded.tags == note.tags,
+              decoded.summary == note.summary,
+              Self.trimmingOuterNewlines(decoded.body) == Self.trimmingOuterNewlines(note.body) else {
+            throw MemoryUpdateError.invalidRequest(
+                "The file would not read back as written (for example because the body starts like front matter)."
+            )
+        }
+    }
+
+    static func contentDiffers(_ old: MemoryNote, _ new: MemoryNote) -> Bool {
+        old.title != new.title || old.tags != new.tags || old.summary != new.summary
+            || !sameBody(old.body, new.body)
+    }
+
+    /// Compares code units, so a change between Unicode-equivalent spellings still counts.
+    private static func sameBody(_ lhs: String, _ rhs: String) -> Bool {
+        func canonical(_ body: String) -> Substring.UTF16View {
+            var text = Substring(FrontMatterCodec.normalizeNewlines(body))
+            while text.utf16.last == 10 {
+                text = Substring(text.unicodeScalars.dropLast())
+            }
+            return text.utf16
+        }
+        return canonical(lhs).elementsEqual(canonical(rhs))
+    }
+
+    private static func trimmingOuterNewlines(_ text: String) -> String {
+        FrontMatterCodec.normalizeNewlines(text).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+    }
+
+    /// Decoding drops a UTF-8 byte order mark; put it back so rewriting the file keeps it.
+    static func textKeepingBOM(_ text: String, data: Data) -> String {
+        guard data.starts(with: [0xEF, 0xBB, 0xBF]), !text.hasPrefix("\u{FEFF}") else { return text }
+        return "\u{FEFF}" + text
+    }
+
     private static func bodiesMatch(_ diskBody: String, expected: String) -> Bool {
         let normalizedDisk = FrontMatterCodec.normalizeNewlines(diskBody)
         let normalizedExpected = FrontMatterCodec.normalizeNewlines(expected)
@@ -651,17 +999,21 @@ public final class MemoryStore: @unchecked Sendable {
         return false
     }
 
-    /// Accepts only `<category>/<file>.md` inside the root: no `..`, no absolute paths, not the
-    /// root-level INDEX.md / AGENTS.md, not inside `assets/` or hidden folders.
+    /// `<category>/<file>.md`: no `..`, no absolute paths, not the root-level INDEX.md / AGENTS.md,
+    /// not inside `assets/` or hidden folders.
+    public static func isMemoryRelativePath(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        return parts.count == 2
+            && !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+            && !parts[0].hasPrefix(".")
+            && parts[0].lowercased() != "assets"
+            && parts[1].lowercased().hasSuffix(".md")
+    }
+
+    /// Accepts only memory paths (see `isMemoryRelativePath`) that stay inside the root.
     func validatedMemoryURL(relativePath: String) throws -> URL {
         let rel = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2,
-              !rel.hasPrefix("/"),
-              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
-              !parts[0].hasPrefix("."),
-              parts[0].lowercased() != "assets",
-              parts[1].lowercased().hasSuffix(".md") else {
+        guard Self.isMemoryRelativePath(rel) else {
             throw MemoryTrashError.invalidPath(relativePath)
         }
         // Build the child from the already-standardized root: standardizing strips a leading
@@ -682,13 +1034,16 @@ public final class MemoryStore: @unchecked Sendable {
         AttachmentLinks.referencedPaths(in: markdown)
     }
 
-    /// Reads and decodes a single memory file along with its creation-date fallback.
-    func readNote(at url: URL) throws -> (text: String, note: MemoryNote, fallbackDate: Date) {
-        let text = try String(contentsOf: url, encoding: .utf8)
+    /// Reads and decodes a single memory file along with its creation-date fallback and raw bytes.
+    func readNote(at url: URL) throws -> (text: String, note: MemoryNote, fallbackDate: Date, data: Data) {
+        let data = try Data(contentsOf: url)
+        // Decoding the bytes keeps the version bytes and the text from the same read. When they are
+        // not UTF-8, `String(contentsOf:)` throws the error callers already know.
+        let text = try String(data: data, encoding: .utf8) ?? String(contentsOf: url, encoding: .utf8)
         let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate)
             ?? Date(timeIntervalSince1970: 0)
         let note = FrontMatterCodec.decode(text, fallbackDate: fallbackDate)
-        return (text: text, note: note, fallbackDate: fallbackDate)
+        return (text: text, note: note, fallbackDate: fallbackDate, data: data)
     }
 
     /// Replaces the contents of an existing file via a same-directory temporary file and `replaceItemAt`
@@ -884,10 +1239,14 @@ public final class MemoryStore: @unchecked Sendable {
         source: String = "knot",
         includeRawRecord: Bool = true,
         retentionDays: Int = MemoryImportancePolicy.defaultRetentionDays,
-        indexBuilder: IndexBuilder? = nil
+        indexBuilder: IndexBuilder? = nil,
+        onExistingTitle: ExistingTitlePolicy = .addSuffix
     ) throws -> SaveAndReindexResult {
         let lock = KnotFileLock(rootDirectory: rootDirectory, fileManager: fileManager)
         return try lock.withLock {
+            if onExistingTitle == .refuse {
+                try refuseExistingTitle(of: draft, taxonomy: taxonomy, language: language)
+            }
             let saved = try save(
                 draft: draft,
                 taxonomy: taxonomy,
@@ -927,30 +1286,54 @@ public final class MemoryStore: @unchecked Sendable {
             let values = try? dirURL.resourceValues(forKeys: [.isDirectoryKey])
             guard values?.isDirectory == true else { continue }
 
-            let files = (try? fileManager.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
-                options: [.skipsHiddenFiles]
-            )) ?? []
-
-            for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                guard fileURL.pathExtension.lowercased() == "md" else { continue }
-                guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-
-                let fallbackDate = (try? fileURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                    ?? Date(timeIntervalSince1970: 0)
-                let note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
-                let relPath = "\(folderName)/\(fileURL.lastPathComponent)"
-                entries.append(makeStoredEntry(
-                    relativePath: relPath,
-                    fileURL: fileURL,
-                    text: content,
-                    note: note
-                ))
-            }
+            entries.append(contentsOf: loadMemories(in: dirURL, folderName: folderName))
         }
 
         return entries
+    }
+
+    private func loadMemories(in dirURL: URL, folderName: String) -> [StoredMemoryEntry] {
+        let files = (try? fileManager.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var entries: [StoredMemoryEntry] = []
+        for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard fileURL.pathExtension.lowercased() == "md" else { continue }
+            guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+
+            let fallbackDate = (try? fileURL.resourceValues(forKeys: [.creationDateKey]).creationDate)
+                ?? Date(timeIntervalSince1970: 0)
+            let note = FrontMatterCodec.decode(content, fallbackDate: fallbackDate)
+            let relPath = "\(folderName)/\(fileURL.lastPathComponent)"
+            entries.append(makeStoredEntry(
+                relativePath: relPath,
+                fileURL: fileURL,
+                text: content,
+                note: note
+            ))
+        }
+        return entries
+    }
+
+    private func refuseExistingTitle(
+        of draft: MemoryDraft,
+        taxonomy: Taxonomy,
+        language: ResolvedLanguage
+    ) throws {
+        func key(_ title: String) -> String {
+            title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .precomposedStringWithCanonicalMapping
+                .lowercased()
+        }
+        let target = resolveSaveTarget(for: draft, taxonomy: taxonomy, language: language)
+        let wanted = key(target.effectiveTitle)
+        let existing = loadMemories(in: target.categoryDir, folderName: target.resolvedCategory)
+        if let match = existing.first(where: { key($0.note.title) == wanted }) {
+            throw MemorySaveError.titleExists(relativePath: match.relativePath, title: match.note.title)
+        }
     }
 
     /// Loads a single memory by relative path (`<category>/<file>.md`), following the same
@@ -960,7 +1343,7 @@ public final class MemoryStore: @unchecked Sendable {
         guard fileManager.fileExists(atPath: noteURL.path) else {
             throw MemoryTrashError.notFound(relativePath)
         }
-        let (text, note, _) = try readNote(at: noteURL)
+        let (text, note, _, _) = try readNote(at: noteURL)
         let normalizedRel = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         return makeStoredEntry(relativePath: normalizedRel, fileURL: noteURL, text: text, note: note)
     }
@@ -1015,8 +1398,11 @@ public final class MemoryStore: @unchecked Sendable {
 
     /// Recursively collects Markdown contents across the vault for attachment reference scanning.
     /// Skips hidden files/folders, root-level `assets/`, and root-level `INDEX.md`.
+    /// Kept versions under `.knot/history/` count too, except those of `excludingHistoryKeys`.
     /// Sets `hadUnreadable = true` if any directory cannot be enumerated or any `.md` file cannot be read.
-    func collectReferencingMarkdown() -> (contents: [String], hadUnreadable: Bool) {
+    func collectReferencingMarkdown(
+        excludingHistoryKeys: Set<String> = []
+    ) -> (contents: [String], hadUnreadable: Bool) {
         guard fileManager.fileExists(atPath: rootDirectory.path) else {
             return ([], false)
         }
@@ -1079,6 +1465,16 @@ public final class MemoryStore: @unchecked Sendable {
         }
 
         scan(directory: rootDirectory, isRoot: true)
+
+        let history = historyMarkdownFiles(excludingKeys: excludingHistoryKeys)
+        hadUnreadable = hadUnreadable || history.hadUnreadable
+        for url in history.files {
+            do {
+                contents.append(try String(contentsOf: url, encoding: .utf8))
+            } catch {
+                hadUnreadable = true
+            }
+        }
         return (contents, hadUnreadable)
     }
 

@@ -182,6 +182,14 @@ final class KnotFindController: ObservableObject {
     @Published private(set) var supplementFocusSignal: Int = 0 // KNOT-HOOK
     private(set) var shouldSelectAllOnFocus: Bool = false
 
+    // KNOT-HOOK: selectable text of the right column
+    private(set) weak var readingTextView: KnotReadingTextView?
+    @Published private(set) var hasReadingSelection = false
+    /// Shown in the footer until the selection changes; a toast would push the selected text down.
+    @Published private(set) var hasCopiedReadingSelection = false
+    /// Replaced by tests, which must not write the system clipboard.
+    var pasteboard: NSPasteboard = .general
+
     let settingsStore: KnotSettingsStore
     private let llmClient: OpenAICompatibleClient
 
@@ -697,10 +705,52 @@ final class KnotFindController: ObservableObject {
     func copyBody(relativePath: String) {
         guard let entry = snapshotByRelativePath[relativePath] else { return }
         select(relativePath: relativePath)
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(entry.note.body, forType: .string)
         showToast(settingsStore.t(.findCopiedBody), isError: false)
+    }
+
+    // MARK: - Reading Selection (KNOT-HOOK)
+
+    /// Called while SwiftUI creates the view, so the flag is published on the next turn.
+    func attachReadingTextView(_ view: KnotReadingTextView) {
+        readingTextView = view
+        view.onSelectionChange = { [weak self, weak view] in
+            guard let self, self.readingTextView === view else { return }
+            self.refreshReadingSelection()
+        }
+        view.onCopy = { [weak self] in self?.copyReadingSelection() }
+        DispatchQueue.main.async { [weak self] in self?.refreshReadingSelection() }
+    }
+
+    /// The replaced view may go away after its successor registered.
+    func detachReadingTextView(_ view: KnotReadingTextView) {
+        guard readingTextView === view else { return }
+        readingTextView = nil
+        DispatchQueue.main.async { [weak self] in self?.refreshReadingSelection() }
+    }
+
+    private func refreshReadingSelection() {
+        let hasSelection = (readingTextView?.selectedRange().length ?? 0) > 0
+        if hasReadingSelection != hasSelection {
+            hasReadingSelection = hasSelection
+        }
+        if hasCopiedReadingSelection {
+            hasCopiedReadingSelection = false
+        }
+    }
+
+    /// The footer's label for ⌘C.
+    var copyActionLabel: L10n {
+        guard hasReadingSelection else { return .findActionCopyBody }
+        return hasCopiedReadingSelection ? .findCopiedSelection : .findActionCopySelection
+    }
+
+    func copyReadingSelection() {
+        guard let text = readingTextView?.selectedCopyText(), !text.isEmpty else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        hasCopiedReadingSelection = true
     }
 
     func copySelectedPath() {
@@ -712,7 +762,6 @@ final class KnotFindController: ObservableObject {
         guard let rootURL = settingsStore.rootDirectoryURL else { return }
         select(relativePath: relativePath)
         let url = rootURL.appendingPathComponent(relativePath, isDirectory: false)
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(url.path, forType: .string)
         showToast(settingsStore.t(.findCopiedPath), isError: false)

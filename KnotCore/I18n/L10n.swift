@@ -309,6 +309,7 @@ public enum L10n: String, CaseIterable, Sendable {
     case findMetaCreatedAt = "记于 %@"
     case findActionOpen = "打开"
     case findActionCopyBody = "复制正文"
+    case findActionCopySelection = "复制所选"
     case findActionCopyPath = "复制路径给 Agent"
     case findActionBackToCapture = "回到记"
     case findCreateNoteAction = "把“%@”记成新记忆"
@@ -317,6 +318,7 @@ public enum L10n: String, CaseIterable, Sendable {
     case findEmptyCategoryMessage = "这个类目下还没有记忆"
     case findNoRootDirectoryMessage = "还没选记忆库文件夹"
     case findCopiedBody = "已复制正文"
+    case findCopiedSelection = "已复制 ✓"
     case findCopiedPath = "已复制路径"
     case findLoadFailed = "读取记忆失败：%@"
 
@@ -703,6 +705,7 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findMetaCreatedAt: return "Saved %@"
         case .findActionOpen: return "Open"
         case .findActionCopyBody: return "Copy body"
+        case .findActionCopySelection: return "Copy selection"
         case .findActionCopyPath: return "Copy path for Agent"
         case .findActionBackToCapture: return "Back to Note"
         case .findCreateNoteAction: return "Save “%@” as new memory"
@@ -711,6 +714,7 @@ public enum L10n: String, CaseIterable, Sendable {
         case .findEmptyCategoryMessage: return "No memories in this category yet"
         case .findNoRootDirectoryMessage: return "No memory folder selected yet"
         case .findCopiedBody: return "Copied body"
+        case .findCopiedSelection: return "Copied ✓"
         case .findCopiedPath: return "Copied path"
         case .findLoadFailed: return "Failed to load memories: %@"
 

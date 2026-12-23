@@ -89,7 +89,7 @@ If the folder is inside Documents or Desktop, macOS asks for folder access the f
 | Questions | `↩` / `⌘↩` / `⌘K` | Next question / organize now / skip questions |
 | Preview | `↩` / `⌘L` / `⌘T` | Save / change category / add tag |
 | Find | `↑↓` / `↩` | Select / open in the default app |
-| Find | `⌘C` / `⌘⇧C` | Copy body / copy file path |
+| Find | `⌘C` / `⌘⇧C` | Copy body (only the selected text after a drag) / copy file path |
 | Find | `⌘E` | Edit the selected memory |
 | Editing | `⌘S` / `esc` | Save / cancel (press `esc` twice to discard changes) |
 | Supplement | `⌘↩` / `⌘⇧↩` | Merge with AI / append directly |

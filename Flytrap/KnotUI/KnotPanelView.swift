@@ -978,10 +978,17 @@ struct KnotPanelShellView: View {
                     action: { findController.beginEditingSelected() }
                 )
 
+                // KNOT-HOOK: with text selected, ⌘C copies just that
                 KnotKeycapActionButton(
                     keycap: "⌘C",
-                    label: settings.t(.findActionCopyBody),
-                    action: { findController.copySelectedBody() }
+                    label: settings.t(findController.copyActionLabel),
+                    action: {
+                        if findController.hasReadingSelection {
+                            findController.copyReadingSelection()
+                        } else {
+                            findController.copySelectedBody()
+                        }
+                    }
                 )
 
                 KnotKeycapActionButton(

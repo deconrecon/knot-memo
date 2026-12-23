@@ -402,6 +402,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let activeTextView = self.panel.firstResponder as? NSTextView
                 let hasIME = activeTextView?.hasMarkedText() ?? false
 
+                // KNOT-HOOK: text selected in the right column takes Cmd+C and Cmd+A
+                if self.appState.knotFindController.hasReadingSelection, mods == .command {
+                    if chars == "c" {
+                        self.appState.knotFindController.copyReadingSelection()
+                        return nil
+                    }
+                    if chars == "a" {
+                        self.appState.knotFindController.readingTextView?.selectAll(nil)
+                        return nil
+                    }
+                }
+
                 if self.appState.knotFindController.isEditing {
                     if mods == .command, chars == "s", !hasIME {
                         self.appState.knotFindController.saveEditing()

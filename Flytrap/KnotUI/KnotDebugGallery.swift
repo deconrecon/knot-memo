@@ -107,7 +107,7 @@ enum KnotDebugGallery {
         let findEntries = populateFindSampleVault(at: findTempRoot)
         let historyRoot = tempRoot.appendingPathComponent("history-vault", isDirectory: true)
         try? FileManager.default.createDirectory(at: historyRoot, withIntermediateDirectories: true)
-        let findSamples = makeRichSamples(at: tempRoot.appendingPathComponent("rich-vault", isDirectory: true))
+        let findSamples = makeFindSamples(entries: findEntries) + makeHistorySamples(at: historyRoot)
 
         let samples = makeSamples(settings: settings, rootDirectory: tempRoot)
         let themes: [(AppTheme, String)] = [
@@ -822,61 +822,6 @@ enum KnotDebugGallery {
 
         let loader = MemoryStore(rootDirectory: rootDirectory)
         return (try? loader.loadAllMemories()) ?? []
-    }
-
-
-    private static func makeRichSamples(at root: URL) -> [FindSampleCase] {
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let taxonomy = Taxonomy.defaultTaxonomy(for: .zhHans)
-        var images = ""
-        let assets = MemoryStore(rootDirectory: root, now: { makeGalleryDate(day: 15, hour: 15) }, randomHex: { "10a1" })
-        for n in 0..<7 {
-            if let png = makeSolidColorPNG(width: 120 + n * 10, height: 90, color: NSColor(knotHex: 0x3B6E8C + UInt32(n) * 0x101000)),
-               let ref = try? assets.importAttachment(data: png, fileExtension: "png") {
-                images += "![](../\(ref.relativePath))\n"
-            }
-        }
-        let bodies: [String] = [
-            "## 标题 heading with `code`\n\n这是一段比较长的正文，用来看换行位置是否一致：里面有 English words、数字 2026-12-23、全角标点（括号）、“引号”，还有 [一个链接](https://example.com) 和《书名号》。\n第二行 **加粗 bold** 和 *italic 斜体* 以及 ~~删掉~~。\n\n### 小标题\n紧跟的一段。",
-            "- 第一项\n  - 嵌套的第二级，这一项写得长一些，让它折到第二行，看看悬挂缩进是不是对齐文字\n1. 有序一\n2. 有序二\n  缩进的续行\n> 引用的一段话，也写长一点让它折行，看看左边的竖线高度对不对。\n> 第二条引用\n\n```\nlet a = 1\n\nfunc 测试() { print(\"a very long line that has to wrap around the code block width\") }\n```\n\n代码之后。",
-            "- [x] 做完的事项 ✅ 2026-12-13\n- [ ] 一条很长的没有日期的待办事项，需要折到第二行才能显示完整，看看行距和复选框的位置\n- [ ] 将来 📅 2027-01-05\n- [ ] 今天 📅 2026-12-16\n  - [ ] 嵌套过期 📅 2026-12-01\n- [x] 完成且有日期 📅 2026-12-01 ✅ 2026-12-13\n\n后面的正文",
-            "只有一行正文。\n" + images + "\n## 原始记录\n> 原话\n- 问：什么\n  答：那个\n## 后续\n后续内容。",
-            images,
-            "符号行 ☐ ℃ ★ → ① ≤\n下一行 🎉 ✅\n\n```\ncode\n```",
-        ]
-        let paths: [String] = bodies.enumerated().compactMap { index, body in
-            let store = MemoryStore(rootDirectory: root, now: { makeGalleryDate(day: 14 - index, hour: 10) }, randomHex: { "c00\(index)" })
-            return try? store.save(
-                draft: MemoryDraft(title: index == 1 ? "一个特别长的标题，长到一行放不下需要折到第二行显示出来" : "样例 \(index)",
-                                   category: L10n.categoryWork.text(.zhHans), tags: ["样例"], summary: "样例", body: body,
-                                   rawInput: "样例", status: .organized),
-                taxonomy: taxonomy, language: .zhHans
-            ).relativePath
-        }
-        let empty = try? MemoryStore(rootDirectory: root, now: { makeGalleryDate(day: 2, hour: 10) }, randomHex: { "c100" }).save(
-            draft: MemoryDraft(title: "空正文", category: L10n.categoryWork.text(.zhHans), summary: "样例", body: "", rawInput: "", status: .organized),
-            taxonomy: taxonomy, language: .zhHans)
-        let longLine = "这一行很长很长，需要在差异视图里折成两行甚至三行才能放得下，前面相同后面不同：保留 7 天 and some English words at the end."
-        let old = try? MemoryStore(rootDirectory: root, now: { makeGalleryDate(day: 1, hour: 10) }, randomHex: { "c101" }).save(
-            draft: MemoryDraft(title: "差异样例旧标题", category: L10n.categoryWork.text(.zhHans), tags: ["甲"], summary: "旧摘要", body: longLine + "\n\n不变一\n不变二\n不变三\n不变四\n不变五\n末行旧", rawInput: "", status: .organized),
-            taxonomy: taxonomy, language: .zhHans)
-        var history: KnotFindController.HistoryState? = nil
-        if let old, let note = try? MemoryStore(rootDirectory: root).loadMemory(relativePath: old.relativePath).note {
-            _ = try? MemoryStore(rootDirectory: root, now: { makeGalleryDate(day: 3, hour: 10) }, randomHex: { "c102" }).updateMemoryAndRebuildIndex(
-                relativePath: old.relativePath, expectedBody: note.body, newTitle: "差异样例新标题",
-                newBody: note.body.replacingOccurrences(of: "保留 7 天", with: "保留 30 天").replacingOccurrences(of: "末行旧", with: "末行新"),
-                taxonomy: taxonomy, language: .zhHans, history: MemoryHistoryContext(action: .edit))
-            history = try? KnotFindController.readHistory(rootURL: root, relativePath: old.relativePath).1
-        }
-        let entries = (try? MemoryStore(rootDirectory: root).loadAllMemories()) ?? []
-        let results = MemorySearch.recent(limit: 8, category: nil, in: entries)
-        return (paths + [empty?.relativePath, old?.relativePath].compactMap { $0 }).enumerated().map { index, path in
-            FindSampleCase(index: 40 + index, slug: "rich", query: "", selectedCategory: nil, showsTodosOnly: false,
-                           debugTodayString: "2026-12-16", results: results,
-                           selectedIndex: results.firstIndex { $0.relativePath == path } ?? 0,
-                           editState: nil, supplementState: nil, pendingDeletePath: nil, snapshot: entries,
-                           historyState: path == old?.relativePath ? history : nil)
-        }
     }
 
     private static func makeFindSamples(entries: [StoredMemoryEntry]) -> [FindSampleCase] {

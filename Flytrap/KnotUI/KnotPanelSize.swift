@@ -160,3 +160,12 @@ struct KnotResizableRegion: NSViewRepresentable {
         return view.subviews.lazy.compactMap { find(in: $0) }.first
     }
 }
+
+extension NSView {
+    /// Lays out SwiftUI content with the changes made just now. Before macOS 26 a change marks its view
+    /// only on the next turn of the run loop, so `layoutSubtreeIfNeeded()` alone would still use the old values.
+    func layOutPendingChanges() {
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+}

@@ -208,7 +208,7 @@ public enum PromptBuilder {
             let names = context.attachmentNames.map { "- \($0)" }.joined(separator: "\n")
             sections.append("""
             <attachments>
-            随这条记录保存的附件，只能看到文件名，看不到内容，不要猜测内容。链接会自动附在正文后面，正文里不用再列。回答里写着"（附件：…）"的，表示用户用这个附件作答，算已经回答，不要再问同一个问题。
+            随这条记录保存的附件，只能看到文件名，看不到内容，不要猜测内容。链接会自动附在正文后面，正文里不用再列。回答里写着"（附件：…）"（或 "(attachments: …)"）的，表示用户用这个附件作答，算已经回答，不要再问同一个问题。
             \(names)
             </attachments>
             """)

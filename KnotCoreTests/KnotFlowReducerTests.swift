@@ -616,6 +616,11 @@ struct KnotFlowReducerTests {
         }.first)
         let prompt = PromptBuilder.buildUserPrompt(context: request.makePromptContext(taxonomy: policy.taxonomy))
         #expect(prompt.contains("<attachments>") && prompt.contains("- 合同.pdf\n"))
+        // It also explains how an answer names its files, in every interface language.
+        let anyFile = AttachmentRef(relativePath: "", originalFilename: "…")
+        for language in ResolvedLanguage.allCases {
+            #expect(prompt.contains(AttachmentLinks.naming([anyFile], after: "", language: language)))
+        }
 
         let plain = KnotLLMRequest(requestID: 1, round: 1, rawInput: "只有文字")
         #expect(!PromptBuilder.buildUserPrompt(context: plain.makePromptContext(taxonomy: policy.taxonomy)).contains("<attachments>"))

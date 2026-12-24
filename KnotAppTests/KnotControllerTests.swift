@@ -194,10 +194,14 @@ final class KnotControllerTests {
         #expect(read(b.appendingPathComponent("assets/\(month)/图.png")) == "B 自己的图")
     }
 
-    @Test("Grilling attachment binds to the focused question at import start and submit waits for the copy")
-    func grillingAttachmentBindsFocusedQuestionAndWaitsForCopy() async throws {
+    @Test(
+        "Grilling attachment binds to the focused question at import start and submit waits for the copy",
+        arguments: [(AppLanguage.zhHans, "A1: （附件：定位.png）"), (.en, "A1: (attachments: 定位.png)")]
+    )
+    func grillingAttachmentBindsFocusedQuestionAndWaitsForCopy(language: AppLanguage, answer: String) async throws {
         let library = try makeLibrary("A")
         let settings = makeSettings(root: library)
+        settings.config.interfaceLanguage = language
         configureLLM(settings)
 
         let transport = MockAppLLMTransport(responses: [
@@ -238,7 +242,7 @@ final class KnotControllerTests {
         #expect(requests.count == 2)
         let secondRequestBody = String(data: requests[1].body, encoding: .utf8) ?? ""
         #expect(secondRequestBody.contains("诊所在哪？"))
-        #expect(secondRequestBody.contains("（附件：定位.png）"))
+        #expect(secondRequestBody.contains(answer))
     }
 
     // MARK: - Find

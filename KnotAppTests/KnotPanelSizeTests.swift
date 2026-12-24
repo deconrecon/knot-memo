@@ -254,18 +254,18 @@ final class KnotPanelSizeTests {
 
     // MARK: - SwiftUI Shell Layout
 
-    private func settleLayout<V: View>(_ host: NSHostingView<V>, in window: NSWindow) -> CGSize {
-        host.layoutSubtreeIfNeeded()
-        let fitted = host.fittingSize
-        let size = NSSize(width: max(ceil(fitted.width), 1), height: max(ceil(fitted.height), 1))
-        window.setContentSize(size)
-        host.frame = NSRect(origin: .zero, size: size)
-        host.layoutSubtreeIfNeeded()
-        return host.fittingSize
+    /// Can imitate macOS 14 and 15, where a SwiftUI change does not mark its view for layout right away.
+    private final class PanelHost<Content: View>: NSHostingView<Content> {
+        var ignoresMarks = false
+
+        override var needsLayout: Bool {
+            get { super.needsLayout }
+            set { if !ignoresMarks { super.needsLayout = newValue } }
+        }
     }
 
-    @Test("KnotPanelShellView fittingSize follows panelSize in Capture and Find")
-    func shellViewFittingSizeFollowsPanelSize() throws {
+    @Test("The content takes the dragged size within the same step, in Capture and Find", arguments: [false, true])
+    func contentFollowsDragAtOnce(likeOlderSystems: Bool) throws {
         _ = NSApplication.shared
 
         let library = base.appendingPathComponent("Vault", isDirectory: true)
@@ -301,17 +301,19 @@ final class KnotPanelSizeTests {
         controller.applyDebugGalleryState(.composing(ComposingContext(rawInput: "")))
         findController.applyDebugGalleryState(isActive: false)
 
+        var content = CGSize.zero
         let shell = KnotPanelShellView(
             controller: controller,
             findController: findController,
             cleanupController: cleanupController,
             settings: settings,
             panelSize: panelSize,
-            textInput: .constant("")
+            textInput: .constant(""),
+            onContentSizeChange: { content = $0 }
         )
         .environment(\.knotSolidGlassFallback, true)
 
-        let host = NSHostingView(rootView: shell)
+        let host = PanelHost(rootView: shell)
         host.frame = NSRect(x: 0, y: 0, width: 440, height: 120)
         let window = NSWindow(
             contentRect: NSRect(x: -10000, y: -10000, width: 440, height: 120),
@@ -323,55 +325,47 @@ final class KnotPanelSizeTests {
         window.contentView = host
         defer { window.close() }
 
-        // Capture default width is 440; setting .input to 200 adds exactly (200 - initialInputHeight).
-        let captureDefault = settleLayout(host, in: window)
-        #expect(abs(captureDefault.width - 440) < 0.5)
-        let inputMarker = try #require(KnotResizableRegion.find(in: host))
-        #expect(inputMarker.region == .input)
-        let initialInputHeight = inputMarker.height
-        #expect(initialInputHeight > 0 && initialInputHeight < 200)
+        /// One step of an edge drag and its end, in the order the App does them.
+        func drag(isFind: Bool, by change: NSSize) throws -> CGSize {
+            let start = content
+            let marker = try #require(KnotResizableRegion.find(in: host))
+            panelSize.beginDrag(isFind: isFind, panel: start, region: marker.region, regionHeight: marker.height)
+            host.ignoresMarks = likeOlderSystems
+            panelSize.drag(to: NSSize(width: start.width + change.width, height: start.height + change.height))
+            host.ignoresMarks = false
+            host.layOutPendingChanges()
+            panelSize.endDrag(regionHeight: KnotResizableRegion.find(in: host)?.height)
+            return content
+        }
 
-        panelSize.beginDrag(
-            isFind: false,
-            panel: captureDefault,
-            region: .input,
-            regionHeight: initialInputHeight
-        )
-        panelSize.drag(to: NSSize(
-            width: 440,
-            height: captureDefault.height + (200 - initialInputHeight)
-        ))
-        panelSize.endDrag(regionHeight: 200)
+        host.layOutPendingChanges()
+        let capture = content
+        #expect(abs(capture.width - 440) < 0.5)
+        let input = try #require(KnotResizableRegion.find(in: host))
+        #expect(input.region == .input)
+        #expect(input.height > 0 && input.height < 100)
 
-        let captureTaller = settleLayout(host, in: window)
-        #expect(abs(captureTaller.width - 440) < 0.5)
-        #expect(abs((captureTaller.height - captureDefault.height) - (200 - initialInputHeight)) < 0.5)
+        let larger = try drag(isFind: false, by: NSSize(width: 60, height: 160))
+        #expect(abs(larger.width - 500) < 0.5)
+        #expect(abs(larger.height - capture.height - 160) < 0.5)
 
-        // Find with results: .find 400 -> 500 adds 100pt height and follows the dragged width.
-        findController.applyDebugGalleryState(
-            isActive: true,
-            snapshot: entries,
-            results: results,
-            selectedIndex: 0
-        )
+        // Made smaller again, the text box keeps the dragged height instead of going back to automatic.
+        let smaller = try drag(isFind: false, by: NSSize(width: 0, height: -60))
+        #expect(abs(smaller.height - capture.height - 100) < 0.5)
+        #expect(abs(panelSize.height(of: .input) - input.height - 100) < 0.5)
 
-        let findDefault = settleLayout(host, in: window)
-        #expect(abs(findDefault.width - 680) < 0.5)
-        let findMarker = try #require(KnotResizableRegion.find(in: host))
-        #expect(findMarker.region == .find)
-        #expect(abs(findMarker.height - 400) < 0.5)
+        host.ignoresMarks = likeOlderSystems
+        findController.applyDebugGalleryState(isActive: true, snapshot: entries, results: results, selectedIndex: 0)
+        host.ignoresMarks = false
+        host.layOutPendingChanges()
+        let find = content
+        #expect(abs(find.width - 680) < 0.5)
+        let body = try #require(KnotResizableRegion.find(in: host))
+        #expect(body.region == .find)
+        #expect(abs(body.height - 400) < 0.5)
 
-        panelSize.beginDrag(
-            isFind: true,
-            panel: findDefault,
-            region: .find,
-            regionHeight: findMarker.height
-        )
-        panelSize.drag(to: NSSize(width: 820, height: findDefault.height + 100))
-        panelSize.endDrag(regionHeight: 500)
-
-        let findResized = settleLayout(host, in: window)
-        #expect(abs(findResized.width - 820) < 0.5)
-        #expect(abs((findResized.height - findDefault.height) - 100) < 0.5)
+        let findLarger = try drag(isFind: true, by: NSSize(width: 140, height: 100))
+        #expect(abs(findLarger.width - 820) < 0.5)
+        #expect(abs(findLarger.height - find.height - 100) < 0.5)
     }
 }

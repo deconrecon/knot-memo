@@ -889,7 +889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         guard sender === panel, isPanelLiveResizing else { return frameSize }
         panelSize.drag(to: frameSize)
-        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.contentView?.layOutPendingChanges()
         guard lastContentSize.width > 0 && lastContentSize.height > 0 else { return frameSize }
         return NSSize(width: ceil(lastContentSize.width), height: ceil(lastContentSize.height))
     }

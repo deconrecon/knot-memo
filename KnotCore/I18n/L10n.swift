@@ -390,6 +390,8 @@ public enum L10n: String, CaseIterable, Sendable {
     // Main application menu (C10)
     case menuAbout = "关于结绳"
     case aboutCredits = "基于 Flytrap（MIT 许可）开发"
+    case settingsSectionAbout = "关于"
+    case aboutReleases = "更新记录"
     case menuHide = "隐藏结绳"
     case menuHideOthers = "隐藏其他"
     case menuShowAll = "全部显示"
@@ -783,6 +785,8 @@ public enum L10n: String, CaseIterable, Sendable {
 
         case .menuAbout: return "About Knot"
         case .aboutCredits: return "Based on Flytrap (MIT License)"
+        case .settingsSectionAbout: return "About"
+        case .aboutReleases: return "Releases"
         case .menuHide: return "Hide Knot"
         case .menuHideOthers: return "Hide Others"
         case .menuShowAll: return "Show All"

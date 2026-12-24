@@ -12,6 +12,7 @@ struct KnotSettingsDebugPreview {
     var displayRootPathOverride: String? = nil
     var displayMCPPathOverride: String? = nil
     var displayLaunchAtLoginOverride: Bool? = nil
+    var displayVersionOverride: String? = nil
 }
 
 private struct KnotSettingsBodyHeightKey: PreferenceKey {
@@ -368,6 +369,21 @@ struct KnotSettingsView: View {
                     isOn: launchAtLoginBinding
                 )
             }
+        }
+
+        // About
+        KnotSettingsGroup(title: settings.t(.settingsSectionAbout)) {
+            KnotSettingsRow(
+                title: aboutRowTitle,
+                subtitle: {
+                    KnotSettingsRowSubtitle(text: settings.t(.aboutCredits))
+                },
+                control: {
+                    KnotSettingsButton(title: settings.t(.aboutReleases)) {
+                        NSWorkspace.shared.open(AppInfo.releasesURL)
+                    }
+                }
+            )
         }
     }
 
@@ -882,6 +898,20 @@ struct KnotSettingsView: View {
     }
 
     // MARK: - Derived Data & Menu Builders
+
+    private var displayedVersionText: String? {
+        if let override = debugPreview?.displayVersionOverride {
+            return override
+        }
+        return AppInfo.versionText(info: Bundle.main.infoDictionary)
+    }
+
+    private var aboutRowTitle: String {
+        if let version = displayedVersionText, !version.isEmpty {
+            return "\(settings.t(.appName)) \(version)"
+        }
+        return settings.t(.appName)
+    }
 
     private var displayedRootPath: String? {
         if let override = debugPreview?.displayRootPathOverride {

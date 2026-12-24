@@ -240,7 +240,8 @@ enum KnotDebugGallery {
                         sampleModels: tab == .ai ? ["local-model-8b", "local-model-32b"] : [],
                         displayRootPathOverride: "~/Documents/Knot/Vault",
                         displayMCPPathOverride: "/Applications/Knot.app/Contents/MacOS/knot-mcp",
-                        displayLaunchAtLoginOverride: true
+                        displayLaunchAtLoginOverride: true,
+                        displayVersionOverride: "1.0.0 (1)"
                     )
                     let windowState = KnotSettingsWindowState(selectedTab: tab)
                     let settingsView = KnotSettingsView(

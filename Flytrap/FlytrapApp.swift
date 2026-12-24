@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settingsWindowState: KnotSettingsWindowState? // KNOT-HOOK
     private var hasAppliedInitialSettingsHeight: Bool = false // KNOT-HOOK
     private var lastSettingsContentHeight: CGFloat = 0 // KNOT-HOOK: latest SwiftUI settings height
+    private var takesFocusBack: Bool = false // KNOT-HOOK: the Dock has the focus only until the menu bar can change
     let appState = AppState()
     let panelSize = KnotPanelSize(defaults: .standard) // KNOT-HOOK
     private let knotSettings = KnotSettingsStore.shared // KNOT-HOOK
@@ -1490,15 +1491,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ]
         )
 
-        let urlString = "https://github.com/deconrecon/knot-memo"
-        var linkAttributes: [NSAttributedString.Key: Any] = [
+        let url = AppInfo.repositoryURL
+        let linkAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
             .paragraphStyle: paragraphStyle,
+            .link: url,
         ]
-        if let url = URL(string: urlString) {
-            linkAttributes[.link] = url
-        }
-        credits.append(NSAttributedString(string: urlString, attributes: linkAttributes))
+        credits.append(NSAttributedString(string: url.absoluteString, attributes: linkAttributes))
 
         NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
     }
@@ -1523,9 +1522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let tab, settingsWindowState?.selectedTab != tab {
                 settingsWindowState?.selectedTab = tab
             }
-            settingsWindow.makeKeyAndOrderFront(nil)
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
+            bringSettingsForward(settingsWindow)
             return
         }
 
@@ -1579,9 +1576,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         settingsWindow = window
 
+        bringSettingsForward(window)
+    }
+
+    // KNOT-HOOK: show Settings together with Knot's own menu bar.
+    // macOS hands over the menu bar only when an App becomes active. Opened from the panel, Knot already
+    // is active, so the menus of the previous App would stay: give the focus to the Dock for an instant
+    // and take it back in applicationDidResignActive.
+    private func bringSettingsForward(_ window: NSWindow) {
+        let isActiveWithoutMenuBar = NSApp.isActive && NSApp.activationPolicy() != .regular
         NSApp.setActivationPolicy(.regular)
         window.makeKeyAndOrderFront(nil)
+        if isActiveWithoutMenuBar,
+           let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
+            takesFocusBack = true
+            if dock.activate() {
+                // If the focus never leaves, a later switch to another App must not be undone.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.takesFocusBack = false
+                }
+                return
+            }
+            takesFocusBack = false
+        }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        guard takesFocusBack else { return }
+        takesFocusBack = false
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     // KNOT-HOOK: resolve settings tab from explicit argument, lastTab UserDefaults, or default .general

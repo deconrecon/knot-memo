@@ -14,17 +14,17 @@
 
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 
-![Capture, follow-up questions, preview](docs/images/flow.png)
+![Capture, follow-up questions, preview](docs/images/en/flow.png)
 
 The name comes from the ancient Chinese practice of *jiéshéng jìshì*: tying a knot in a cord to remember something.
 
 Press a hotkey and the panel drops down from the menu bar. Type a few words such as "Wed dentist". The AI first asks for what is missing (what time? which clinic?), then writes a memory with a title, category and tags into a folder you choose. Every memory is a separate Markdown file that Obsidian, any editor, or another AI agent can read directly.
 
-The interface is available in Simplified Chinese and English (the screenshots show the Chinese UI).
+The interface is available in Simplified Chinese and English.
 
 ## Features
 
-- **Capture**: starts as one line and grows as you type. `⌘↩` is **AI Organize**; `⌘⇧↩` is **Just Save**, which keeps your raw text without AI. Drop or paste images and files.
+- **Capture** (the **Note** tab): starts as one line and grows as you type. `⌘↩` is **AI Organize**; `⌘⇧↩` is **Just Save**, which keeps your raw text without AI. Drop or paste images and files.
 - **Follow-up questions**: when information is missing, the AI asks a few questions first (up to 3 rounds, configurable). Press Return for the next question, or `⌘↩` to organize with what you have. Images and files work as answers too (the AI only sees their names).
 - **Preview**: shows the file name and category first. Click the title or body to edit, `⌘L` to change the category, `⌘T` to add a tag, Return to save.
 - **Find**: `⌘F` opens search; the panel widens into a list on the left and the full note on the right. If nothing matches, Return turns your query into a new memory. `⌘E` edits the title and body in place; right-click to reveal a memory in Finder, archive it (undoable) or move it to the Trash. Tables in a note are shown as tables and scroll sideways when they are too wide. File names are the title, with (2) added on a clash.
@@ -39,13 +39,15 @@ The interface is available in Simplified Chinese and English (the screenshots sh
 - **Agent-friendly**: the memory folder keeps an `INDEX.md` and an `AGENTS.md` up to date, and the bundled `knot-mcp` server lets Claude Code and other MCP clients search, read, add and change memories.
 - **Any model**: any OpenAI-compatible endpoint works, such as a local Ollama, LM Studio or oMLX, or a cloud service. Thinking effort is configurable.
 
-![Find](docs/images/find.png)
+![Find](docs/images/en/find.png)
 
-![Three looks, light and dark](docs/images/themes.png)
+![Version history and supplement](docs/images/en/history.png)
+
+![Three looks, light and dark](docs/images/en/themes.png)
 
 ## Install
 
-**Download**: get `Knot-x.x.x-arm64.dmg` from [Releases](https://github.com/deconrecon/knot-memo/releases/latest) (Apple silicon, macOS 14 or later), open it and drag Knot into Applications.
+**Download**: get `Knot-x.x.x-arm64.dmg` from [Releases](https://github.com/deconrecon/knot-memo/releases/latest) (Apple silicon, macOS 14 or later), open it and drag Knot into Applications. If Knot is already installed, its version is at the bottom of **Settings → General**.
 
 The app is not signed with an Apple Developer ID or notarized, so macOS blocks the first launch:
 
@@ -77,7 +79,7 @@ Knot lives in the menu bar and has no Dock icon. On first launch it opens Settin
 
 If the folder is inside Documents or Desktop, macOS asks for folder access the first time Knot reads or writes it. Click **Allow**.
 
-![Settings](docs/images/settings.png)
+![Settings](docs/images/en/settings.png)
 
 ## Shortcuts
 
@@ -142,7 +144,7 @@ For Claude Code:
 claude mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-mcp
 ```
 
-The **Advanced** tab in Settings has a button that copies this path.
+Or skip the command: click **Copy** in the **Advanced** tab of Settings and send the setup instructions to Claude Code, Codex or another agent. It connects Knot for you.
 
 ## Privacy
 

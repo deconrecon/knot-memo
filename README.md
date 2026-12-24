@@ -39,11 +39,13 @@
 
 ![找](docs/images/find.png)
 
+![历史版本和补充](docs/images/history.png)
+
 ![三套外观，各有浅色和深色](docs/images/themes.png)
 
 ## 安装
 
-**下载安装包**：在 [Releases](https://github.com/deconrecon/knot-memo/releases/latest) 下载 `Knot-x.x.x-arm64.dmg`（Apple 芯片 Mac，macOS 14 及以上），打开后把"结绳"拖进"应用程序"。
+**下载安装包**：在 [Releases](https://github.com/deconrecon/knot-memo/releases/latest) 下载 `Knot-x.x.x-arm64.dmg`（Apple 芯片 Mac，macOS 14 及以上），打开后把"结绳"拖进"应用程序"。已经装了的，在"设置 → 通用"最下面看版本号。
 
 安装包没有 Apple 开发者签名，也没有经过公证，第一次打开会被系统拦下：
 
@@ -140,7 +142,7 @@ source: knot
 claude mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-mcp
 ```
 
-设置的"高级"页可以一键复制这条命令的路径。
+也可以不敲命令：在设置的"高级"页点"复制"，把这段接入说明发给 Claude Code、Codex 等 Agent，它会帮你接好。
 
 ## 隐私
 
